@@ -8513,6 +8513,25 @@ fn a_ligature_glyph_keeps_its_letters_in_typing_order() {
     }
 }
 
+/// The report: a Council memo exported to Word came out with every Arabic line backwards
+/// ("خيراتلا17 ربمتبس2026"). Export, rich copy and the other readers take their text from
+/// `reading_blocks`, which joined the glyphs in the order they are drawn and, unlike the editor,
+/// never turned a right-to-left line into the order it is read. They read as the editor does,
+/// ligature, digits and spaces included, through save and reopen.
+#[test]
+fn reading_blocks_read_arabic_in_typing_order_like_the_editor() {
+    // Drawn left to right: م لأ س, a space, 12, a space, ا ن.
+    let doc = word_arabic_page("BT /F1 12 Tf 200 700 Td (BYA 12 DE) Tj ET");
+    for doc in [&doc, &reopen(&doc)] {
+        let read: Vec<String> = text::reading_blocks(doc, 0).unwrap().into_iter().map(|b| b.text).collect();
+        assert_eq!(read, ["نا 12 سلأم"]);
+        assert_eq!(read[0], text::text_blocks(doc, 0).unwrap()[0].editor_text);
+    }
+    // A Latin line is read as drawn.
+    let latin = word_arabic_page("BT /F1 12 Tf 200 700 Td (12 :12) Tj ET");
+    assert_eq!(text::reading_blocks(&latin, 0).unwrap()[0].text, "12 :12");
+}
+
 /// The report: clicking an Arabic word in a Word-made PDF opened only that word for editing.
 /// Word draws each run of a line (a word, the spaces, a number) in its own text object, each one
 /// to the left of the one before; they are one row and one paragraph, in typing order, with the

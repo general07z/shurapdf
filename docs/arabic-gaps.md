@@ -25,6 +25,7 @@
 | Add **new** Arabic text (shaped, bidi, searchable, copy-paste in correct order) | ✅ | `edit.add-text` |
 | Read, search and copy Arabic from existing PDFs | ✅ | `create.text-extraction` |
 | Arabic in Word → PDF | ✅ shaped RTL, tables, headers, Arabic-Indic digits, heading bookmarks (synthetic tests) | `create.from-office` |
+| Arabic in PDF → Word (export) | 🟡 lines in reading order, ligatures and numbers included (#91); the PDF's font is not yet named on the runs | `create.export-docx` |
 | **Typing** right-to-left inside the text box (caret moves RTL) | ✅ right-aligned box in the Arabic interface, caret moves on screen, Backspace one letter (kittest) | `misc.rtl-ui` |
 | Bold/italic for added Arabic text | ✅ synthetic bold (fill + stroke) and italic (slant), as Word draws a one-weight face | `edit.add-text` |
 | **Edit existing** Arabic text in a PDF (retype a paragraph) | ✅ shaped: the paragraph is redrawn as added text in its box (Noto Sans Arabic, right-aligned, /ActualText); turned and OCR paragraphs not yet | `edit.rtl-cjk-editing` |
