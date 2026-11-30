@@ -38,6 +38,20 @@ PR numbers are `general07z/shurapdf` pull requests.
   its privacy note ("PdfCraft works offline…") and the title bar's Discord button, at the
   owner's request (#77). The constant meant to hide that button (`COMMUNITY_PROMPTS`) was
   never checked there.
+- The Council's layout (owner's choice from a review of the interface, #88), in the branded
+  build only (`crates/ui-egui/src/council.rs`); nothing is removed, every tool stays in the menus
+  and in Find tools and commands (Ctrl+K):
+  - All tools leaves out print production, measuring, guided actions, a search index, JavaScript
+    and the AI assistant (a search in the tools view still finds them); PDF standards stay, for
+    PDF/A archiving.
+  - The navigation rail shows Layers only for a document with layers, and Tags only while open.
+  - The quick toolbar has Edit text & images where Crop was (Crop stays in Edit ▸ Pages).
+  - The title bar leaves the theme to View ▸ Display theme and Preferences.
+  - Home recommends Organize, Comments, Combine, Edit, Compress and Export, without the Open
+    file tile (the title bar's + Open stays).
+  - The Edit workspace tab reads "Edit PDF", apart from the Edit menu, where the language says it.
+  - Every interface sentence that named PdfCraft names ShuraPDF, and so does the window title
+    (`i18n::branded`).
 - High compression preset for Compress a PDF (#16).
 - A signature image loses its paper background whatever its colour (#33).
 - Windows build on GitHub Actions, English by default, release checksums (#6, #14, #19, #20, #27).

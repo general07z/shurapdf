@@ -1611,3 +1611,21 @@ fn image_paste_and_home_notifications_are_translated() {
         }
     }
 }
+
+#[test]
+fn a_build_under_its_own_name_says_it_wherever_a_wording_says_pdfcraft() {
+    let cache = std::sync::Mutex::default();
+    let said = rename("Files you open in PdfCraft appear here.", "ShuraPDF", &cache);
+    assert_eq!(said, "Files you open in ShuraPDF appear here.");
+    // The second time comes from the cache, the same sentence.
+    assert!(std::ptr::eq(said, rename("Files you open in PdfCraft appear here.", "ShuraPDF", &cache)));
+    assert_eq!(rename("حول PdfCraft", "ShuraPDF", &cache), "حول ShuraPDF");
+    // Wordings without the name, and PdfCraft's own build, are left as they are.
+    assert_eq!(rename("Open file", "ShuraPDF", &cache), "Open file");
+    assert_eq!(rename("About PdfCraft", "PdfCraft", &cache), "About PdfCraft");
+    // Past the cap a new wording keeps the upstream name rather than growing the cache.
+    for i in 0..BRANDED_CAP {
+        rename(&format!("PdfCraft {i}"), "ShuraPDF", &cache);
+    }
+    assert_eq!(rename("One more PdfCraft wording", "ShuraPDF", &cache), "One more PdfCraft wording");
+}

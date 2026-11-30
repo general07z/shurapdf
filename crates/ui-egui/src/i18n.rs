@@ -554,9 +554,41 @@ pub fn key_name(s: &str) -> &str {
     lang.i18n().get(lang.lang, "key", s).unwrap_or(s)
 }
 
-/// Translate an English UI string; unknown strings come back unchanged.
+/// Translate an English UI string; unknown strings come back unchanged. A build under its own
+/// name says that name wherever the wording says PdfCraft ([`branded`]).
 pub fn tr(lang: Lang, s: &str) -> &str {
-    lang.i18n().t(lang.lang, s)
+    branded(lang.i18n().t(lang.lang, s))
+}
+
+/// The most branded wordings [`branded`] keeps. Wordings are the app's own sentences, a few
+/// dozen of which name the app; the cap keeps a wording built at run time from growing the cache
+/// without end (past it, the wording keeps PdfCraft).
+const BRANDED_CAP: usize = 1024;
+
+/// `s` with PdfCraft replaced by [`crate::PRODUCT_NAME`] in a build under its own name (ShuraPDF),
+/// so no sentence in the interface names the upstream app. PdfCraft's own build returns `s`.
+pub fn branded(s: &str) -> &str {
+    static CACHE: LazyLock<std::sync::Mutex<std::collections::HashMap<String, &'static str>>> = LazyLock::new(Default::default);
+    rename(s, crate::PRODUCT_NAME, &CACHE)
+}
+
+/// [`branded`] with the name and the cache given, for the tests.
+fn rename<'a>(s: &'a str, name: &str, cache: &std::sync::Mutex<std::collections::HashMap<String, &'static str>>) -> &'a str {
+    const UPSTREAM: &str = "PdfCraft";
+    if name == UPSTREAM || !s.contains(UPSTREAM) {
+        return s;
+    }
+    // A poisoned lock only means another thread panicked while holding it; the map is still whole.
+    let mut map = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(&done) = map.get(s) {
+        return done;
+    }
+    if map.len() >= BRANDED_CAP {
+        return s;
+    }
+    let done: &'static str = Box::leak(s.replace(UPSTREAM, name).into_boxed_str());
+    map.insert(s.to_owned(), done);
+    done
 }
 
 /// How the layers below say their own sentences in the current language.
@@ -572,7 +604,7 @@ pub fn words(wording: &str) -> String {
 
 /// Like [`tr`], for an English string that needs a disambiguating `context`.
 pub fn tr_ctx<'a>(lang: Lang, context: &str, s: &'a str) -> &'a str {
-    lang.i18n().tc(lang.lang, context, s)
+    branded(lang.i18n().tc(lang.lang, context, s))
 }
 
 /// A string keyed by its command id, falling back to the translation of the English `label`. Only
@@ -693,7 +725,7 @@ pub fn command_label(text: &str) -> String {
 pub fn menu_label(id: &str, label: &str) -> String {
     let lang = current();
     match own_id(lang, id, label).then(|| lang.i18n().get(lang.lang, "@id", id)).flatten() {
-        Some(translated) => translated.to_owned(),
+        Some(translated) => branded(translated).to_owned(),
         None => command_label(label),
     }
 }
@@ -702,7 +734,9 @@ pub fn menu_label(id: &str, label: &str) -> String {
 /// The form is the language's CLDR category; `{n}` is written in `0`–`9` without grouping or
 /// isolate marks, as PdfCraft always has.
 pub fn trn(lang: Lang, n: u64, one: &str, other: &str) -> String {
-    lang.i18n().trn_plain(lang.lang, n, one, other)
+    let said = lang.i18n().trn_plain(lang.lang, n, one, other);
+    // Not through `branded`'s cache: the count makes each sentence new.
+    if crate::PRODUCT_NAME != "PdfCraft" && said.contains("PdfCraft") { said.replace("PdfCraft", crate::PRODUCT_NAME) } else { said }
 }
 
 /// `name` lowercased with the Latin accents that occur in language names folded away, so a
