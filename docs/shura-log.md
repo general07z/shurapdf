@@ -52,6 +52,10 @@ PR numbers are `general07z/shurapdf` pull requests.
   - The Edit workspace tab reads "Edit PDF", apart from the Edit menu, where the language says it.
   - Every interface sentence that named PdfCraft names ShuraPDF, and so does the window title
     (`i18n::branded`).
+- Fill & Sign keeps a second saved signature beside the first and the initials: three saved in
+  all (owner's request, #89). Add another signature makes it; a click on either places it (the
+  one placed lists first); Remove on the first brings the other up. It is kept in the settings
+  as `more_signatures`. The automation tools don't reach saved signatures (they never did).
 - High compression preset for Compress a PDF (#16).
 - A signature image loses its paper background whatever its colour (#33).
 - Windows build on GitHub Actions, English by default, release checksums (#6, #14, #19, #20, #27).

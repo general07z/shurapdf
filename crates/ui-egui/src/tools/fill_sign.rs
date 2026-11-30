@@ -399,55 +399,192 @@ pub(crate) fn script_preview(text: &str, w: usize, h: usize) -> egui::ColorImage
     img
 }
 
-/// Saved previews and add/remove controls, shared by the left panel and quick-tool picker.
+/// How many saved signatures there may be beside the one placed: with the initials, three saved
+/// in all.
+pub(crate) const MORE_SIGNATURES: usize = 1;
+
+/// What a click in the saved-signature list asks for, beside a registry command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pick {
+    Run(&'static str),
+    /// Place `more_signatures[k]`: it becomes the signature placed.
+    Use(usize),
+    /// Change `more_signatures[k]`, or make a new one past the end.
+    Change(usize),
+    Remove(usize),
+}
+
+impl crate::PdfCraftApp {
+    /// Makes `more_signatures[k]` the signature placed, and puts the one placed until now in its
+    /// place, so the list keeps every signature. Out of range, nothing changes.
+    pub(crate) fn use_saved_signature(&mut self, k: usize) {
+        let Some(other) = self.more_signatures.get_mut(k) else { return };
+        match self.signature.as_mut() {
+            Some(current) => std::mem::swap(current, other),
+            None => self.signature = Some(self.more_signatures.remove(k)),
+        }
+    }
+
+    /// Removes the signature placed; the first other saved signature takes its place.
+    pub(crate) fn remove_saved_signature(&mut self) {
+        self.signature = if self.more_signatures.is_empty() { None } else { Some(self.more_signatures.remove(0)) };
+    }
+
+    /// Keeps `saved`, made in the Create signature dialog for `signature_slot`, and makes it the
+    /// signature placed. A slot past the end adds it while there is room.
+    pub(crate) fn keep_signature(&mut self, saved: Option<SavedSig>) {
+        let slot = self.signature_slot.take();
+        let Some(saved) = saved else {
+            // An empty draft clears the signature it was for, as before; an empty new one is nothing.
+            if slot.is_none() {
+                self.signature = None;
+            }
+            return;
+        };
+        match slot {
+            Some(k) if self.signature.is_some() => {
+                if let Some(old) = self.more_signatures.get_mut(k) {
+                    *old = saved;
+                    self.use_saved_signature(k);
+                } else if self.more_signatures.len() < MORE_SIGNATURES {
+                    self.more_signatures.push(saved);
+                    self.use_saved_signature(self.more_signatures.len().saturating_sub(1));
+                }
+            }
+            _ => self.signature = Some(saved),
+        }
+    }
+}
+
+/// Saved previews and add/remove controls, shared by the left panel and quick-tool picker: the
+/// signature placed, the other saved signature and Add another signature, then the initials.
 pub(crate) fn signature_entries(ui: &mut egui::Ui, app: &mut crate::PdfCraftApp, t: &Tokens) -> Option<&'static str> {
     ui.set_width(ui.available_width().clamp(240.0, 248.0));
-    let mut command = None;
-    for (i, (saved, what, use_id, change_id, remove_id)) in [
-        (app.signature.as_ref(), "signature", "sign.fill.signature", "sign.fill.signature.change", "sign.fill.signature.remove"),
-        (app.initials.as_ref(), "initials", "sign.fill.initials", "sign.fill.initials.change", "sign.fill.initials.remove"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let label = |template: &str| crate::i18n::fmt(tl!(template), &[("what", tl!(what))]);
-        let Some(saved) = saved else {
-            if crate::widgets::ghost_button(ui, "plus", &label("Add {what}")).clicked() {
-                command = Some(use_id);
+    let mut pick = None;
+    let signature_on = app.quick_tool == crate::QuickTool::Fill(FillTool::Signature);
+    let initials_on = app.quick_tool == crate::QuickTool::Fill(FillTool::Initials);
+    let signature_label = |template: &str| crate::i18n::fmt(tl!(template), &[("what", tl!("signature"))]);
+    let initials_label = |template: &str| crate::i18n::fmt(tl!(template), &[("what", tl!("initials"))]);
+    match app.signature.as_ref() {
+        None => {
+            if crate::widgets::ghost_button(ui, "plus", &signature_label("Add {what}")).clicked() {
+                pick = Some(Pick::Run("sign.fill.signature"));
             }
-            continue;
-        };
-        let on = app.quick_tool == crate::QuickTool::Fill(if i == 0 { FillTool::Signature } else { FillTool::Initials });
-        let wash = ui.painter().add(egui::Shape::Noop);
-        let row = ui.horizontal(|ui| {
-            let (rect, response) = ui.allocate_exact_size(vec2((ui.available_width() - 68.0).max(140.0), 52.0), Sense::click());
-            let use_label = label("Use {what}");
-            response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, use_label.clone()));
-            let painter = ui.painter_at(rect);
-            painter.rect_filled(rect, CornerRadius::same(4), Color32::WHITE);
-            painter.rect_stroke(
-                rect,
-                CornerRadius::same(4),
-                Stroke::new(1.0, if on || response.hovered() { t.accent } else { t.border }),
-                egui::StrokeKind::Inside,
-            );
-            paint_saved(ui, rect.shrink(8.0), saved, &mut app.saved_signature_previews[i], &format!("saved-{what}"));
-            if crate::theme::hand(response).on_hover_text(label("Place saved {what}")).clicked() {
-                command = Some(use_id);
-            }
-            if crate::icons::button(ui, "pencil", 26.0, false, &label("Change {what}")).clicked() {
-                command = Some(change_id);
-            }
-            if crate::icons::button(ui, "x", 26.0, false, &label("Remove saved {what}")).clicked() {
-                command = Some(remove_id);
-            }
-        });
-        if on {
-            ui.painter().set(wash, egui::Shape::rect_filled(row.response.rect.expand(3.0), CornerRadius::same(6), t.accent_soft));
         }
-        ui.add_space(4.0);
+        Some(saved) => {
+            let row = Row { saved, on: signature_on, preview: &mut app.saved_signature_previews[0], key: "saved-signature".into() };
+            if let Some(p) = saved_row(ui, t, row, &signature_label) {
+                pick = Some(match p {
+                    RowPick::Use => Pick::Run("sign.fill.signature"),
+                    RowPick::Change => Pick::Run("sign.fill.signature.change"),
+                    RowPick::Remove => Pick::Run("sign.fill.signature.remove"),
+                });
+            }
+            for (k, saved) in app.more_signatures.iter().enumerate().take(MORE_SIGNATURES) {
+                let Some(preview) = app.saved_signature_previews.get_mut(2 + k) else { break };
+                let row = Row { saved, on: false, preview, key: format!("saved-signature-{k}") };
+                if let Some(p) = saved_row(ui, t, row, &signature_label) {
+                    pick = Some(match p {
+                        RowPick::Use => Pick::Use(k),
+                        RowPick::Change => Pick::Change(k),
+                        RowPick::Remove => Pick::Remove(k),
+                    });
+                }
+            }
+            if app.more_signatures.len() < MORE_SIGNATURES && crate::widgets::ghost_button(ui, "plus", tl!("Add another signature")).clicked() {
+                pick = Some(Pick::Change(app.more_signatures.len()));
+            }
+        }
     }
-    command
+    match app.initials.as_ref() {
+        None => {
+            if crate::widgets::ghost_button(ui, "plus", &initials_label("Add {what}")).clicked() {
+                pick = Some(Pick::Run("sign.fill.initials"));
+            }
+        }
+        Some(saved) => {
+            let row = Row { saved, on: initials_on, preview: &mut app.saved_signature_previews[1], key: "saved-initials".into() };
+            if let Some(p) = saved_row(ui, t, row, &initials_label) {
+                pick = Some(Pick::Run(match p {
+                    RowPick::Use => "sign.fill.initials",
+                    RowPick::Change => "sign.fill.initials.change",
+                    RowPick::Remove => "sign.fill.initials.remove",
+                }));
+            }
+        }
+    }
+    match pick? {
+        Pick::Run(command) => Some(command),
+        Pick::Use(k) => {
+            app.use_saved_signature(k);
+            Some("sign.fill.signature")
+        }
+        Pick::Change(k) => {
+            app.signature_draft =
+                app.more_signatures.get(k).map_or_else(|| SigDraft::new(false, &app.comment_prefs.author), |s| SigDraft::from_saved(false, s));
+            app.signature_slot = Some(k);
+            app.dialog = Some(crate::Dialog::Signature);
+            None
+        }
+        Pick::Remove(k) => {
+            if k < app.more_signatures.len() {
+                app.more_signatures.remove(k);
+            }
+            None
+        }
+    }
+}
+
+/// One saved signature's row in [`signature_entries`].
+struct Row<'a> {
+    saved: &'a SavedSig,
+    /// Its tool is the one in use.
+    on: bool,
+    preview: &'a mut Option<(SavedSig, egui::TextureHandle)>,
+    key: String,
+}
+
+/// What a row's click asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowPick {
+    Use,
+    Change,
+    Remove,
+}
+
+/// A saved signature's preview (a click places it), then Change and Remove.
+fn saved_row(ui: &mut egui::Ui, t: &Tokens, row: Row<'_>, label: &dyn Fn(&str) -> String) -> Option<RowPick> {
+    let mut pick = None;
+    let wash = ui.painter().add(egui::Shape::Noop);
+    let drawn = ui.horizontal(|ui| {
+        let (rect, response) = ui.allocate_exact_size(vec2((ui.available_width() - 68.0).max(140.0), 52.0), Sense::click());
+        let use_label = label("Use {what}");
+        let on = row.on;
+        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, use_label.clone()));
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, CornerRadius::same(4), Color32::WHITE);
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(4),
+            Stroke::new(1.0, if row.on || response.hovered() { t.accent } else { t.border }),
+            egui::StrokeKind::Inside,
+        );
+        paint_saved(ui, rect.shrink(8.0), row.saved, row.preview, &row.key);
+        if crate::theme::hand(response).on_hover_text(label("Place saved {what}")).clicked() {
+            pick = Some(RowPick::Use);
+        }
+        if crate::icons::button(ui, "pencil", 26.0, false, &label("Change {what}")).clicked() {
+            pick = Some(RowPick::Change);
+        }
+        if crate::icons::button(ui, "x", 26.0, false, &label("Remove saved {what}")).clicked() {
+            pick = Some(RowPick::Remove);
+        }
+    });
+    if row.on {
+        ui.painter().set(wash, egui::Shape::rect_filled(drawn.response.rect.expand(3.0), CornerRadius::same(6), t.accent_soft));
+    }
+    ui.add_space(4.0);
+    pick
 }
 
 /// Draw a saved signature as large as fits in `rect`, centred: typed text and images through
@@ -1027,6 +1164,58 @@ impl crate::PdfCraftApp {
 
 #[cfg(test)]
 mod tests {
+    use super::{MORE_SIGNATURES, SavedSig};
+
+    fn typed(name: &str) -> SavedSig {
+        SavedSig::Typed(name.into())
+    }
+
+    #[test]
+    fn three_saved_with_the_initials_and_the_one_used_is_placed() {
+        let mut app = crate::PdfCraftApp::default();
+        app.keep_signature(Some(typed("first")));
+        // Add another signature: the new one is placed, the first kept beside it.
+        app.signature_slot = Some(0);
+        app.keep_signature(Some(typed("second")));
+        assert_eq!(app.signature, Some(typed("second")));
+        assert_eq!(app.more_signatures, [typed("first")]);
+        assert_eq!(MORE_SIGNATURES, 1, "two signatures and the initials: three saved");
+        // No room past that: a further one is not kept, and nothing is lost.
+        app.signature_slot = Some(1);
+        app.keep_signature(Some(typed("third")));
+        assert_eq!((app.signature.clone(), app.more_signatures.clone()), (Some(typed("second")), vec![typed("first")]));
+        // Using the other swaps them; out of range changes nothing.
+        app.use_saved_signature(0);
+        assert_eq!((app.signature.clone(), app.more_signatures.clone()), (Some(typed("first")), vec![typed("second")]));
+        app.use_saved_signature(5);
+        assert_eq!(app.signature, Some(typed("first")));
+        // Changing the other one keeps it and places it.
+        app.signature_slot = Some(0);
+        app.keep_signature(Some(typed("changed")));
+        assert_eq!((app.signature.clone(), app.more_signatures.clone()), (Some(typed("changed")), vec![typed("first")]));
+        // An empty draft for the other one removes nothing.
+        app.signature_slot = Some(0);
+        app.keep_signature(None);
+        assert_eq!(app.more_signatures, [typed("first")]);
+        // Removing the one placed brings the other up.
+        app.remove_saved_signature();
+        assert_eq!((app.signature.clone(), app.more_signatures.clone()), (Some(typed("first")), vec![]));
+        app.remove_saved_signature();
+        assert_eq!(app.signature, None);
+    }
+
+    #[test]
+    fn the_other_signature_survives_a_restart_and_damaged_settings_are_dropped() {
+        let app = crate::PdfCraftApp { signature: Some(typed("placed")), more_signatures: vec![typed("other")], ..Default::default() };
+        let mut again = crate::PdfCraftApp::default();
+        again.restore(&app.persist());
+        assert_eq!(again.signature, Some(typed("placed")));
+        assert_eq!(again.more_signatures, [typed("other")]);
+        let mut damaged = crate::PdfCraftApp::default();
+        damaged.restore(r#"{"more_signatures":[{"Image":"%%%"},{"Typed":"a"},{"Typed":"b"},{"Typed":"c"}]}"#);
+        assert_eq!(damaged.more_signatures, [typed("a")], "a damaged one is skipped, and never more than the list holds");
+    }
+
     #[test]
     fn undo_removes_the_last_stroke_and_skips_empty_ones() {
         let mut d = super::SigDraft { drawing: true, ..Default::default() };

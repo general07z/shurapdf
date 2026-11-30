@@ -1451,7 +1451,7 @@ fn dialog_signature(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending)
             app.initials = d.saved();
             crate::fill_sign::FillTool::Initials
         } else {
-            app.signature = d.saved();
+            app.keep_signature(d.saved());
             crate::fill_sign::FillTool::Signature
         };
         app.fill_tool = tool;

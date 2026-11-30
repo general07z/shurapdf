@@ -866,12 +866,19 @@ pub struct PdfCraftApp {
     /// The saved Fill & Sign signature and initials (drawn or typed).
     pub signature: Option<fill_sign::SavedSig>,
     pub initials: Option<fill_sign::SavedSig>,
+    /// Up to [`fill_sign::MORE_SIGNATURES`] other saved signatures, beside `signature` (the one
+    /// placed). Using one moves it to `signature` and puts that one in its place.
+    pub more_signatures: Vec<fill_sign::SavedSig>,
+    /// Which saved signature the Create signature dialog is making: `None` for `signature`,
+    /// `Some(k)` for `more_signatures[k]` (a new one when `k` is past the end).
+    pub(crate) signature_slot: Option<usize>,
     /// The Create signature / initials dialog, and its typed preview.
     pub signature_draft: fill_sign::SigDraft,
     pub(crate) signature_preview: Option<(fill_sign::SavedSig, egui::TextureHandle)>,
     /// The Scan tab's photo, keyed by its version.
     pub(crate) signature_photo: Option<(u64, egui::TextureHandle)>,
-    pub(crate) saved_signature_previews: [Option<(fill_sign::SavedSig, egui::TextureHandle)>; 2],
+    /// Previews of the saved signature, the initials, then the other saved signatures.
+    pub(crate) saved_signature_previews: [Option<(fill_sign::SavedSig, egui::TextureHandle)>; 2 + fill_sign::MORE_SIGNATURES],
     /// What visible digital signatures show on their left, and its preview in Sign as.
     pub sign_graphic: sign_ui::SignGraphic,
     pub(crate) sign_graphic_preview: Option<(fill_sign::SavedSig, egui::TextureHandle)>,
