@@ -491,9 +491,7 @@ pub(crate) fn signature_entries(ui: &mut egui::Ui, app: &mut crate::PdfCraftApp,
                     });
                 }
             }
-            if app.more_signatures.len() < MORE_SIGNATURES
-                && crate::widgets::ghost_button(ui, "plus", tl!("Add another signature")).clicked()
-            {
+            if app.more_signatures.len() < MORE_SIGNATURES && crate::widgets::ghost_button(ui, "plus", tl!("Add another signature")).clicked() {
                 pick = Some(Pick::Change(app.more_signatures.len()));
             }
         }
@@ -522,10 +520,8 @@ pub(crate) fn signature_entries(ui: &mut egui::Ui, app: &mut crate::PdfCraftApp,
             Some("sign.fill.signature")
         }
         Pick::Change(k) => {
-            app.signature_draft = app.more_signatures.get(k).map_or_else(
-                || SigDraft::new(false, &app.comment_prefs.author),
-                |s| SigDraft::from_saved(false, s),
-            );
+            app.signature_draft =
+                app.more_signatures.get(k).map_or_else(|| SigDraft::new(false, &app.comment_prefs.author), |s| SigDraft::from_saved(false, s));
             app.signature_slot = Some(k);
             app.dialog = Some(crate::Dialog::Signature);
             None
@@ -1210,9 +1206,7 @@ mod tests {
 
     #[test]
     fn the_other_signature_survives_a_restart_and_damaged_settings_are_dropped() {
-        let mut app = crate::PdfCraftApp::default();
-        app.signature = Some(typed("placed"));
-        app.more_signatures = vec![typed("other")];
+        let app = crate::PdfCraftApp { signature: Some(typed("placed")), more_signatures: vec![typed("other")], ..Default::default() };
         let mut again = crate::PdfCraftApp::default();
         again.restore(&app.persist());
         assert_eq!(again.signature, Some(typed("placed")));
