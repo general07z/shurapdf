@@ -16435,3 +16435,19 @@ fn bolding_one_word_keeps_the_line_one_row() {
     assert_eq!(blocks.len(), 1, "{blocks:?}");
     assert_eq!(blocks[0].editor_text, "Page 1", "{:?}", blocks[0].rows);
 }
+
+/// The report: bold text in a Word-made PDF came out of Export to Word regular. Word draws bold in a
+/// face it has only the regular of (Tajawal) by filling and stroking each glyph in its colour
+/// (`2 Tr`): the reading takes that as bold, as Word does. An outline in another colour, or none,
+/// is not bold; nor is fill-and-stroke with no line.
+#[test]
+fn reading_takes_words_synthetic_bold_for_bold() {
+    let bold = |content: &str| text::reading_blocks(&word_arabic_page(content), 0).unwrap().first().map(|b| b.bold);
+    assert_eq!(bold("BT /F1 12 Tf 2 Tr 0.36 w 200 700 Td (BA) Tj ET"), Some(true), "black on black");
+    assert_eq!(bold("BT /F1 12 Tf 0 0 1 rg 0 0 1 RG 2 Tr 0.36 w 200 700 Td (BA) Tj ET"), Some(true), "blue on blue");
+    assert_eq!(bold("BT /F1 12 Tf 0 0 1 rg 1 0 0 RG 2 Tr 0.36 w 200 700 Td (BA) Tj ET"), Some(false), "a red outline is an effect");
+    assert_eq!(bold("BT /F1 12 Tf 2 Tr 0 w 200 700 Td (BA) Tj ET"), Some(false), "no line");
+    assert_eq!(bold("BT /F1 12 Tf 200 700 Td (BA) Tj ET"), Some(false), "filled only");
+    let doc = word_arabic_page("BT /F1 12 Tf 2 Tr 0.36 w 200 700 Td (BA) Tj ET");
+    assert_eq!(text::reading_blocks(&reopen(&doc), 0).unwrap().first().map(|b| b.bold), Some(true), "after save and reopen");
+}

@@ -372,15 +372,23 @@ fn section(page: &Page) -> String {
     )
 }
 
-/// The box a flowing page's text and pictures fill, [x0, y0, x1, y1] in points (y up); `None` for
-/// a page with neither.
+/// The box a flowing page's content fills, [x0, y0, x1, y1] in points (y up): across, its text
+/// column (a letterhead or a footer band drawn across the page is not the column, so pictures count
+/// only on a page without text); down, its text and pictures, which flow together. `None` for a page
+/// with neither.
 fn content_box(page: &Page) -> Option<[f64; 4]> {
-    page.blocks
-        .iter()
-        .map(|b| b.rect)
-        .chain(page.images.iter().map(|i| i.rect))
-        .filter(|r| r.iter().all(|v| v.is_finite()) && r[2] > r[0] && r[3] >= r[1])
-        .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])
+    let union = |rects: &mut dyn Iterator<Item = [f64; 4]>| {
+        rects
+            .filter(|r| r.iter().all(|v| v.is_finite()) && r[2] > r[0] && r[3] >= r[1])
+            .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])
+    };
+    let text = union(&mut page.blocks.iter().map(|b| b.rect));
+    let all = union(&mut page.blocks.iter().map(|b| b.rect).chain(page.images.iter().map(|i| i.rect)));
+    // Across: the text's column. Down: everything, as the pictures flow with the text.
+    match (text, all) {
+        (Some(t), Some(a)) => Some([t[0], a[1], t[2], a[3]]),
+        (_, all) => all,
+    }
 }
 
 /// A page's margins in twips (top, right, bottom, left): where its content starts on the PDF page, so
@@ -457,59 +465,100 @@ fn paragraph_pitch(runs: &[Run]) -> f64 {
     line_pitch(&runs.iter().map(|r| r.block.rect).collect::<Vec<_>>(), size)
 }
 
-/// The lists of a Word document: each list its own numbering instance (`w:num`), so a list that
-/// starts again starts from its own first number; each kind of marker one definition.
+/// Most list levels Word has (`w:ilvl` 0 to 8).
+const LIST_LEVELS: usize = 9;
+
+/// One list of a Word document, as its levels: each the indent its markers start at (points from
+/// the column's start edge), the marker kind its numbered or bulleted items have (none until one
+/// comes), and the number its first such item has.
+#[derive(Default)]
+struct List {
+    levels: Vec<(f64, Option<ListKind>, u32)>,
+}
+
+/// The lists of a Word document. Each list is one numbering instance (`w:num`) with a definition
+/// of its own (`w:abstractNum`) that has a level for each indent its items start at: an item set in
+/// further than the one before is a sub-item, numbered on a level of its own that Word restarts
+/// under each parent item.
 #[derive(Default)]
 struct Lists {
-    kinds: Vec<ListKind>,
-    /// Each instance: the definition (index into `kinds`) and its first number.
-    nums: Vec<(usize, u32)>,
-    /// The list the last paragraph belonged to (its kind and `w:numId`), which the next item of
-    /// the same kind continues.
-    open: Option<(ListKind, usize)>,
+    lists: Vec<List>,
+    /// The list the last paragraph belonged to (an index into `lists`), which the next item continues.
+    open: Option<usize>,
 }
 
 impl Lists {
-    /// The `w:numId` of an item of `kind` numbered `number`: the open list's when it continues it.
-    fn item(&mut self, kind: ListKind, number: u32) -> usize {
-        if let Some((open, id)) = self.open
-            && open == kind
-        {
-            return id;
+    /// The `w:numId` and `w:ilvl` of a list item whose marker starts `indent` points from the
+    /// column's start edge: `kind` and `number` for a numbered or bulleted one, `None` for one whose
+    /// marker stays typed (it has a level, keeps the list open, and gets no numbering). An item
+    /// starting less far in than the list's first level, or whose level already numbers another
+    /// kind of marker, starts a new list. `size` is the item's text size (the indent tolerance).
+    fn item(&mut self, kind: Option<ListKind>, number: u32, indent: f64, size: f64) -> Option<(usize, usize)> {
+        let tol = if size.is_finite() { (size * 0.75).clamp(3.0, 12.0) } else { 6.0 };
+        let fits = |list: &List| -> Option<usize> {
+            let first = list.levels.first()?.0;
+            if indent < first - tol {
+                return None;
+            }
+            match list.levels.iter().position(|(at, _, _)| (at - indent).abs() <= tol) {
+                Some(level) => list.levels.get(level).is_some_and(|(_, k, _)| kind.is_none() || k.is_none() || *k == kind).then_some(level),
+                // Deeper than its deepest level: a new one, up to Word's nine.
+                None => (list.levels.last().is_some_and(|(at, _, _)| indent > *at) && list.levels.len() < LIST_LEVELS).then_some(list.levels.len()),
+            }
+        };
+        let (at, level) = match self.open.and_then(|i| self.lists.get(i).and_then(fits).map(|level| (i, level))) {
+            Some(found) => found,
+            None => {
+                self.lists.push(List::default());
+                (self.lists.len() - 1, 0)
+            }
+        };
+        self.open = Some(at);
+        let list = self.lists.get_mut(at)?;
+        // Deeper levels stay defined for the items already on them; Word restarts their numbers
+        // under each item of a shallower level.
+        if level == list.levels.len() {
+            list.levels.push((indent, None, 1));
         }
-        let definition = self.kinds.iter().position(|k| *k == kind).unwrap_or_else(|| {
-            self.kinds.push(kind);
-            self.kinds.len() - 1
-        });
-        self.nums.push((definition, number.max(1)));
-        let id = self.nums.len();
-        self.open = Some((kind, id));
-        id
+        let slot = list.levels.get_mut(level)?;
+        if let Some(kind) = kind
+            && slot.1.is_none()
+        {
+            *slot = (slot.0, Some(kind), number.max(1));
+        }
+        kind.map(|_| (at + 1, level))
     }
 
-    /// `numbering.xml`, or `None` when the document has no list.
+    /// `numbering.xml`, or `None` when the document has no numbered or bulleted item.
     fn xml(&self) -> Option<String> {
-        if self.nums.is_empty() {
+        if !self.lists.iter().any(|l| l.levels.iter().any(|(_, k, _)| k.is_some())) {
             return None;
         }
         let mut s = String::from(
             "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<w:numbering xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">",
         );
-        for (i, kind) in self.kinds.iter().enumerate() {
-            let (format, text) = match kind {
-                ListKind::Bullet(c) => ("bullet", c.to_string()),
-                ListKind::Number(mark) => ("decimal", format!("%1{mark}")),
-            };
-            s.push_str(&format!(
-                "<w:abstractNum w:abstractNumId=\"{i}\"><w:multiLevelType w:val=\"singleLevel\"/><w:lvl w:ilvl=\"0\"><w:start w:val=\"1\"/><w:numFmt w:val=\"{format}\"/><w:lvlText w:val=\"{}\"/><w:lvlJc w:val=\"left\"/></w:lvl></w:abstractNum>",
-                esc_attr(&text)
-            ));
+        for (i, list) in self.lists.iter().enumerate() {
+            let kind = if list.levels.len() > 1 { "multilevel" } else { "singleLevel" };
+            s.push_str(&format!("<w:abstractNum w:abstractNumId=\"{i}\"><w:multiLevelType w:val=\"{kind}\"/>"));
+            for (level, (_, marker, start)) in list.levels.iter().enumerate() {
+                // Each level shows its own number only (`%2.`), as a typed sub-list does.
+                let n = level + 1;
+                let (format, text) = match marker {
+                    Some(ListKind::Bullet(c)) => ("bullet", c.to_string()),
+                    Some(ListKind::Number(mark)) => ("decimal", format!("%{n}{mark}")),
+                    Some(ListKind::Letter { upper, mark }) => (if *upper { "upperLetter" } else { "lowerLetter" }, format!("%{n}{mark}")),
+                    // A level of typed markers only: no item is numbered on it.
+                    None => ("none", String::new()),
+                };
+                s.push_str(&format!(
+                    "<w:lvl w:ilvl=\"{level}\"><w:start w:val=\"{start}\"/><w:numFmt w:val=\"{format}\"/><w:lvlText w:val=\"{}\"/><w:lvlJc w:val=\"left\"/></w:lvl>",
+                    esc_attr(&text)
+                ));
+            }
+            s.push_str("</w:abstractNum>");
         }
-        for (k, (definition, start)) in self.nums.iter().enumerate() {
-            s.push_str(&format!(
-                "<w:num w:numId=\"{}\"><w:abstractNumId w:val=\"{definition}\"/><w:lvlOverride w:ilvl=\"0\"><w:startOverride w:val=\"{start}\"/></w:lvlOverride></w:num>",
-                k + 1
-            ));
+        for i in 0..self.lists.len() {
+            s.push_str(&format!("<w:num w:numId=\"{}\"><w:abstractNumId w:val=\"{i}\"/></w:num>", i + 1));
         }
         s.push_str("</w:numbering>");
         Some(s)
@@ -548,12 +597,25 @@ fn word_lang(tag: &str) -> String {
     format!("<w:lang {attribute}=\"{}\"/>", esc(tag))
 }
 
-/// A paragraph that is a list item: its marker's kind (`None` for one kept as typed), number, and
-/// the indent of its text and the hang of its marker (twips). A numbered or bulleted item loses its
+/// A list item paragraph, as [`list_item`] reads it.
+#[derive(Clone, Copy)]
+struct ListItem {
+    /// The marker's kind, `None` for one kept as typed.
+    kind: Option<ListKind>,
+    number: u32,
+    /// How far the marker starts from the column's start edge (points): the item's level.
+    at: f64,
+    /// The indent of the text and the hang of the marker (twips).
+    hanging: (i64, i64),
+}
+
+/// A paragraph that is a list item: its marker's kind (`None` for one kept as typed), number, how
+/// far its marker starts from the column's start edge (points: its level), and the indent of its
+/// text and the hang of its marker (twips). A numbered or bulleted item loses its
 /// marker from `ordered` (Word draws it); one kept as typed has a tab after it, to the hang. The
 /// hang is how far the text starts after the marker on the page when they are runs of their own,
 /// a quarter inch otherwise.
-fn list_item(ordered: &mut Vec<(String, &Block)>, rect: [f64; 4], column: [f64; 2], rtl: bool) -> Option<(Option<ListKind>, u32, (i64, i64))> {
+fn list_item(ordered: &mut Vec<(String, &Block)>, rect: [f64; 4], column: [f64; 2], rtl: bool) -> Option<ListItem> {
     let (first, first_block) = ordered.first().map(|(t, b)| (t.clone(), *b))?;
     // A number marker drawn alone in a right-to-left line shows its mark first (`.1`): read it as typed.
     let first = match number_marker(first_block) {
@@ -587,7 +649,7 @@ fn list_item(ordered: &mut Vec<(String, &Block)>, rect: [f64; 4], column: [f64; 
             }
         }
     }
-    Some((marker.kind, marker.number, (indent, hang)))
+    Some(ListItem { kind: marker.kind, number: marker.number, at: marker_at, hanging: (indent, hang) })
 }
 
 /// A Word document (.docx, Office Open XML). Ordinary pages flow as paragraphs and tables;
@@ -642,15 +704,17 @@ pub fn docx_with_language(pages: &[Page], title: &str, language: Option<&str>) -
                         let mut ordered = runs_in_reading_order(runs, rtl);
                         let item = if *lvl == 0 { list_item(&mut ordered, rect, column, rtl) } else { None };
                         let numbering = match item {
-                            Some((Some(kind), number, _)) => {
-                                format!("<w:numPr><w:ilvl w:val=\"0\"/><w:numId w:val=\"{}\"/></w:numPr>", lists.item(kind, number))
-                            }
-                            _ => {
+                            Some(ListItem { kind, number, at, .. }) => match lists.item(kind, number, at, size) {
+                                Some((id, level)) => format!("<w:numPr><w:ilvl w:val=\"{level}\"/><w:numId w:val=\"{id}\"/></w:numPr>"),
+                                // A sub-item whose marker stays typed: the list goes on after it.
+                                None => String::new(),
+                            },
+                            None => {
                                 lists.open = None;
                                 String::new()
                             }
                         };
-                        let hanging = item.map(|(_, _, hanging)| hanging);
+                        let hanging = item.map(|i| i.hanging);
                         body.push_str(&format!(
                             "<w:p><w:pPr>{style}{numbering}{}{}</w:pPr>",
                             bidi_ppr(rtl),
@@ -674,12 +738,27 @@ pub fn docx_with_language(pages: &[Page], title: &str, language: Option<&str>) -
                         if room_for(&media, im) {
                             let n = media.len() + 1;
                             let name = format!("image{n}.{}", im.ext);
-                            // Size on the page, at most the text width.
+                            // Size on the page, at most the page's width less a quarter inch a side.
                             let (w, h) = ((im.rect[2] - im.rect[0]).max(1.0), (im.rect[3] - im.rect[1]).max(1.0));
-                            let k = (text_w / w).min(1.0);
+                            let room = (page.width - 36.0).max(text_w);
+                            let k = if room.is_finite() && room > 0.0 { (room / w).min(1.0) } else { (text_w / w).min(1.0) };
                             let (cx, cy) = (emu(w * k), emu(h * k));
-                            // A picture keeps its place across the column, as a paragraph does.
-                            let ppr = placement(im.rect, column, 12.0, false, gap_before(im.rect[3], im.rect[1], 0.0), 0.0, None);
+                            // A picture keeps its place across the column, as a paragraph does; one
+                            // that reaches past the column (a letterhead) reaches past the margins
+                            // as far, through negative indents.
+                            let before = gap_before(im.rect[3], im.rect[1], 0.0);
+                            let past = [column[0] - im.rect[0], im.rect[2] - column[1]];
+                            let ppr = if past.iter().any(|p| p.is_finite() && *p > 1.0) {
+                                let out = |p: f64| if p.is_finite() { (p.max(0.0) * 20.0).round().min(31680.0) as i64 } else { 0 };
+                                format!(
+                                    "<w:spacing w:before=\"{}\" w:after=\"0\"/><w:ind w:left=\"{}\" w:right=\"{}\"/>",
+                                    out(before).min(2880),
+                                    -out(past[0]),
+                                    -out(past[1])
+                                )
+                            } else {
+                                placement(im.rect, column, 12.0, false, before, 0.0, None)
+                            };
                             lists.open = None;
                             body.push_str(&format!("<w:p><w:pPr>{ppr}</w:pPr><w:r><w:drawing><wp:inline><wp:extent cx=\"{cx}\" cy=\"{cy}\"/>"));
                             body.push_str(&picture_xml(n, &name, (cx, cy), None));

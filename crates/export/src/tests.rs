@@ -1726,10 +1726,12 @@ fn word_writes_arabic_and_bulleted_lists_as_word_lists() {
     assert!(para("أولا").contains(">١.\tأولا</w:t>"), "{}", para("أولا"));
     let numbering = part(&docx, "word/numbering.xml");
     assert!(numbering.contains("<w:numFmt w:val=\"decimal\"/><w:lvlText w:val=\"%1-\"/>"), "{numbering}");
+    // The second list has a definition of its own, starting from its first item's number.
     assert!(
-        numbering.contains("<w:num w:numId=\"2\"><w:abstractNumId w:val=\"0\"/><w:lvlOverride w:ilvl=\"0\"><w:startOverride w:val=\"3\"/>"),
+        numbering.contains("<w:abstractNum w:abstractNumId=\"1\"><w:multiLevelType w:val=\"singleLevel\"/><w:lvl w:ilvl=\"0\"><w:start w:val=\"3\"/><w:numFmt w:val=\"decimal\"/><w:lvlText w:val=\"%1-\"/>"),
         "{numbering}"
     );
+    assert!(numbering.contains("<w:num w:numId=\"2\"><w:abstractNumId w:val=\"1\"/></w:num>"), "{numbering}");
     assert!(numbering.contains("<w:numFmt w:val=\"bullet\"/><w:lvlText w:val=\"•\"/>"), "{numbering}");
     assert!(part(&docx, "word/_rels/document.xml.rels").contains("Target=\"numbering.xml\""));
     assert!(part(&docx, "[Content_Types].xml").contains("/word/numbering.xml"));
@@ -1752,6 +1754,8 @@ fn list_markers_are_told_from_text() {
     assert_eq!(kind("\u{F0B7}\titem"), Some((Some(crate::flow::ListKind::Bullet('•')), 1, "item".into())));
     assert_eq!(kind("٢. البند"), Some((None, 0, "البند".into())));
     assert_eq!(kind("أ) البند"), Some((None, 0, "البند".into())));
+    assert_eq!(kind("c) halls"), Some((Some(crate::flow::ListKind::Letter { upper: false, mark: ')' }), 3, "halls".into())));
+    assert_eq!(kind("B) Fees"), Some((Some(crate::flow::ListKind::Letter { upper: true, mark: ')' }), 2, "Fees".into())));
     for text in ["1.5 kg", "2026. Year", "i.e. this", "-5 degrees", "12345. x", "", "   "] {
         assert_eq!(kind(text), None, "{text:?}");
     }
@@ -1801,4 +1805,92 @@ fn a_right_to_left_list_keeps_each_marker_with_its_item() {
     assert_eq!(xml.matches("<w:numId w:val=\"2\"/>").count(), 1, "{xml}");
     let numbering = part(&docx, "word/numbering.xml");
     assert!(numbering.contains("<w:lvlText w:val=\"%1.\"/>") && numbering.contains("<w:lvlText w:val=\"•\"/>"), "{numbering}");
+}
+
+/// Nested lists: an item set further in than the one before is a sub-item, on a level of its own
+/// in the same Word list (`w:ilvl`), lettered or bulleted as the page has it; an item back at the
+/// first indent is the parent list's next. A sub-item kept as typed (an Arabic letter) has its
+/// level's indent and no numbering, and the parent list goes on after it, in Arabic as in English.
+#[test]
+fn word_writes_nested_lists_on_their_levels() {
+    let at = |text: &str, x0: f64, y: f64| Block { rect: [x0, y, 400.0, y + 12.0], ..line(text, 0.0, 0.0, 0.0) };
+    let blocks = vec![
+        at("1. Scope", 72.0, 700.0),
+        at("a) rooms", 90.0, 684.0),
+        at("b) halls", 90.0, 668.0),
+        at("• screens", 108.0, 652.0),
+        at("2. Fees", 72.0, 636.0),
+        at("a) yearly", 90.0, 620.0),
+    ];
+    let p = Page { width: 612.0, height: 792.0, blocks, ..Page::default() };
+    let file = docx(&[p], "Nested");
+    let xml = part(&file, "word/document.xml");
+    let level = |needle: &str| {
+        let para = xml.split("<w:p>").find(|p| p.contains(needle)).unwrap_or_else(|| panic!("{needle}: {xml}"));
+        let n = |key: &str| para.split(key).nth(1).and_then(|r| r.split('"').next()).map(str::to_owned);
+        (n("<w:numId w:val=\""), n("<w:ilvl w:val=\""))
+    };
+    let one = |l: &str| (Some("1".to_string()), Some(l.to_string()));
+    assert_eq!(level("Scope"), one("0"));
+    assert_eq!(level("rooms"), one("1"));
+    assert_eq!(level("halls"), one("1"));
+    assert_eq!(level("screens"), one("2"));
+    assert_eq!(level("Fees"), one("0"), "back at the first indent: the parent list's next item");
+    assert_eq!(level("yearly"), one("1"));
+    let numbering = part(&file, "word/numbering.xml");
+    assert!(numbering.contains("<w:multiLevelType w:val=\"multilevel\"/>"), "{numbering}");
+    assert!(numbering.contains("<w:lvl w:ilvl=\"0\"><w:start w:val=\"1\"/><w:numFmt w:val=\"decimal\"/><w:lvlText w:val=\"%1.\"/>"), "{numbering}");
+    assert!(
+        numbering.contains("<w:lvl w:ilvl=\"1\"><w:start w:val=\"1\"/><w:numFmt w:val=\"lowerLetter\"/><w:lvlText w:val=\"%2)\"/>"),
+        "{numbering}"
+    );
+    assert!(numbering.contains("<w:lvl w:ilvl=\"2\"><w:start w:val=\"1\"/><w:numFmt w:val=\"bullet\"/><w:lvlText w:val=\"•\"/>"), "{numbering}");
+    assert_eq!(numbering.matches("<w:num ").count(), 1, "one list: {numbering}");
+
+    // Arabic, right to left: indents from the right; the Arabic letters stay typed.
+    let at = |text: &str, x1: f64, y: f64| Block { rect: [200.0, y, x1, y + 12.0], ..line(text, 0.0, 0.0, 0.0) };
+    let blocks = vec![
+        at("1- البند الأول", 540.0, 700.0),
+        at("أ) الفرع الأول", 522.0, 684.0),
+        at("ب) الفرع الثاني", 522.0, 668.0),
+        at("2- البند الثاني", 540.0, 652.0),
+    ];
+    let p = Page { width: 612.0, height: 792.0, blocks, ..Page::default() };
+    let xml = part(&docx(&[p], "Arabic"), "word/document.xml");
+    let para = |needle: &str| xml.split("<w:p>").find(|p| p.contains(needle)).unwrap_or_else(|| panic!("{needle}: {xml}")).to_owned();
+    assert!(para("البند الأول").contains("<w:numId w:val=\"1\"/>"));
+    assert!(!para("الفرع الأول").contains("<w:numPr>") && para("الفرع الأول").contains(">أ)\tالفرع الأول<"), "{}", para("الفرع الأول"));
+    assert!(
+        para("البند الثاني").contains("<w:ilvl w:val=\"0\"/><w:numId w:val=\"1\"/>"),
+        "the list goes on after typed sub-items: {}",
+        para("البند الثاني")
+    );
+}
+
+/// The report: a memo with a letterhead and a footer band drawn across the page came out with a
+/// quarter-inch margin all round, so its justified paragraphs read as centred and its lines as
+/// indented. The side margins are the text's column; the top and bottom are where the text and the
+/// pictures (which flow with it) start and end; a picture wider than the column reaches past the
+/// margins through negative indents, at its own size.
+#[test]
+fn word_takes_its_margins_from_the_text_and_lets_a_letterhead_reach_past_them() {
+    let png = Image {
+        ext: "png",
+        bytes: std::sync::Arc::from(&[0x89u8, b'P', b'N', b'G'][..]),
+        rect: [10.0, 700.0, 602.0, 780.0],
+        size: [592.0, 80.0],
+        rotation: 0.0,
+    };
+    let body = Block {
+        rect: [69.3, 560.0, 540.2, 620.0],
+        line_pitch: 25.0,
+        ..line("نص المذكرة في عدة أسطر يملأ عرض العمود كاملا من الجانبين", 0.0, 0.0, 0.0)
+    };
+    let p = Page { width: 612.0, height: 792.0, blocks: vec![body], images: vec![png], ..Page::default() };
+    let xml = part(&docx(&[p], "Memo"), "word/document.xml");
+    // Sides: 69.3 and 71.8 pt; top: 12 pt above the letterhead, at least a quarter inch.
+    assert!(xml.contains("<w:pgMar w:top=\"360\" w:right=\"1436\" w:bottom=\"1440\" w:left=\"1386\""), "{xml}");
+    assert!(xml.contains("<w:ind w:left=\"-1186\" w:right=\"-1236\"/>"), "the letterhead reaches past both margins: {xml}");
+    assert!(xml.contains("cx=\"7315200\""), "its own width, up to the page less a quarter inch a side (576 pt): {xml}");
+    assert!(xml.contains("<w:jc w:val=\"both\"/>"), "the body fills the column: justified: {xml}");
 }

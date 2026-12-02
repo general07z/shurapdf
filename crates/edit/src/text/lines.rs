@@ -433,6 +433,21 @@ pub(crate) fn page_dict(doc: &Document, page: usize) -> Result<pdfcraft_model::P
     pdfcraft_model::pages(doc).into_iter().nth(page).ok_or(EditError::NoSuchPage(page))
 }
 
+/// Whether text in `state` is synthetic bold: filled and stroked (`2 Tr`) with a line of some width
+/// in the colour it is filled with (the same operator and operands, the stroking twin of the fill's;
+/// both unset is black on black).
+pub(super) fn synthetic_bold(state: &TextState) -> bool {
+    let colour = |ops: &[Op], names: [&[u8]; 5]| {
+        ops.iter()
+            .rev()
+            .find(|op| names.contains(&op.op.as_slice()))
+            .map(|op| (names.iter().position(|n| *n == op.op.as_slice()), op.operands.clone()))
+    };
+    let fill = colour(&state.fill, [b"g", b"rg", b"k", b"sc", b"scn"]);
+    let stroke = colour(&state.stroke, [b"G", b"RG", b"K", b"SC", b"SCN"]);
+    state.render_mode == 2 && state.line_width.unwrap_or(1.0) > 0.0 && fill == stroke
+}
+
 fn fill_color(fill: &[Op]) -> [f64; 3] {
     let Some(op) = fill.iter().rev().find(|op| matches!(op.op.as_slice(), b"g" | b"rg" | b"k" | b"sc" | b"scn")) else {
         return [0.0, 0.0, 0.0];
@@ -961,6 +976,12 @@ pub(super) fn reading_lines(doc: &Document, page: usize) -> Result<(Vec<TextLine
     let stream_of = |i: usize| ops.get(i).map_or(0, |op| pieces.pieces_of(op).0);
     walk(&mut w, &ops, &res, &mut carry, &stream_of)?;
     let mut lines = w.lines;
+    // Word draws bold in a face that has no bold (one installed regular only) by filling and
+    // stroking each glyph in its colour (`2 Tr`): synthetic bold. A reader takes it as bold, as
+    // Word does; the font's name and flags say regular.
+    for l in &mut lines {
+        l.bold |= synthetic_bold(&l.origin.state);
+    }
     // Content streams draw right-to-left lines in visual order; a reader reads them in typing
     // order, as the editor does ([`text_lines_in`]). Right-to-left ActualText is already in it.
     for l in lines.iter_mut().filter(|l| !l.logical_order) {
