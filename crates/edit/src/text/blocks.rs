@@ -411,6 +411,10 @@ pub struct ReadingBlocks {
     /// is missing from `blocks`; [`crate::reading_images`] walks the same forms and misses
     /// their images too.
     pub truncated: bool,
+    /// Each paragraph's rows (its [`TextBlock::rows`]), top to bottom as grouped, as the boxes
+    /// [x0, y0, x1, y1] in page user space their text fills: how far apart they are is the
+    /// paragraph's line spacing.
+    pub row_rects: Vec<Vec<[f64; 4]>>,
 }
 
 /// [`reading_blocks`], saying whether the limits that bound reading left text out. A page
@@ -418,7 +422,8 @@ pub struct ReadingBlocks {
 /// truncated result.
 pub fn reading_blocks_checked(doc: &Document, page: usize) -> Result<ReadingBlocks, EditError> {
     let (lines, truncated) = reading_lines(doc, page)?;
-    Ok(ReadingBlocks { blocks: regions::group_reading_blocks(&lines), truncated })
+    let (blocks, row_rects) = regions::group_reading_blocks(&lines).into_iter().unzip();
+    Ok(ReadingBlocks { blocks, truncated, row_rects })
 }
 
 // An ideographic space carries intentional Japanese spacing, including paragraph indentation.

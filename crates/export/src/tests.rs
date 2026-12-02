@@ -13,6 +13,7 @@ fn varied_page(n: usize) -> Page {
             rotation: 0.0,
             space_around: [false; 2],
             font: String::new(),
+            line_pitch: 0.0,
         })
         .collect();
     Page { width: 612.0, height: 792.0, blocks, images: Vec::new(), background: None, rules: Vec::new() }
@@ -55,6 +56,7 @@ fn page() -> Page {
         rotation: 0.0,
         space_around: [false; 2],
         font: String::new(),
+        line_pitch: 0.0,
     };
     Page {
         width: 612.0,
@@ -190,6 +192,7 @@ fn word_overlap_does_not_consume_invoice_body_space() {
         rotation: 0.0,
         space_around: [false; 2],
         font: String::new(),
+        line_pitch: 0.0,
     });
     p.images = page().images;
     let xml = part(&docx(&[p], "Invoice"), "word/document.xml");
@@ -333,6 +336,7 @@ fn word_opens_text_with_control_characters_and_long_pages() {
         rotation: 0.0,
         space_around: [false; 2],
         font: String::new(),
+        line_pitch: 0.0,
     });
     let xml = part(&docx(&[p.clone()], "Receipt\u{1}"), "word/document.xml");
     assert!(xml.contains(">Total 4.50\tGBP</w:t>"), "{xml}");
@@ -401,6 +405,7 @@ fn rtf_escapes_and_sizes() {
         rotation: 0.0,
         space_around: [false; 2],
         font: String::new(),
+        line_pitch: 0.0,
     });
     let r = rtf(&[p]);
     assert!(r.starts_with("{\\rtf1") && r.ends_with('}'));
@@ -462,6 +467,7 @@ fn table_page() -> Page {
         rotation: 0.0,
         space_around: [false; 2],
         font: String::new(),
+        line_pitch: 0.0,
     };
     Page {
         width: 612.0,
@@ -487,6 +493,7 @@ fn table_page() -> Page {
                 rotation: 0.0,
                 space_around: [false; 2],
                 font: String::new(),
+                line_pitch: 0.0,
             },
         ],
         images: Vec::new(),
@@ -559,6 +566,7 @@ fn a_staircase_of_blocks_is_not_a_huge_table() {
                 rotation: 0.0,
                 space_around: [false; 2],
                 font: String::new(),
+                line_pitch: 0.0,
             }
         })
         .collect();
@@ -588,6 +596,7 @@ fn word_opens_tables_up_to_its_column_limit() {
                         rotation: 0.0,
                         space_around: [false; 2],
                         font: String::new(),
+                        line_pitch: 0.0,
                     }
                 })
             })
@@ -613,6 +622,7 @@ fn block(t: &str, x0: f64, y0: f64, x1: f64, y1: f64) -> Block {
         rotation: 0.0,
         space_around: [false; 2],
         font: String::new(),
+        line_pitch: 0.0,
     }
 }
 
@@ -735,6 +745,7 @@ fn two_column_body_text_is_not_mistaken_for_a_table() {
         rotation: 0.0,
         space_around: [false; 2],
         font: String::new(),
+        line_pitch: 0.0,
     };
     let p = Page {
         width: 612.0,
@@ -980,6 +991,7 @@ fn markdown_escapes_markup_and_keeps_emphasis_and_tables() {
         rotation: 0.0,
         space_around: [false; 2],
         font: String::new(),
+        line_pitch: 0.0,
     };
     let p = Page {
         width: 612.0,
@@ -1039,6 +1051,7 @@ fn two_column_and_turned_text_export_in_reading_order() {
         rotation: 0.0,
         space_around: [false; 2],
         font: String::new(),
+        line_pitch: 0.0,
     };
     let columns = Page {
         width: 595.0,
@@ -1078,6 +1091,7 @@ fn two_column_and_turned_text_export_in_reading_order() {
         rotation: -90.0,
         space_around: [false; 2],
         font: String::new(),
+        line_pitch: 0.0,
     };
     let rotated = Page {
         width: 792.0,
@@ -1390,18 +1404,26 @@ fn bulleted_list(bullet: &str) -> Vec<Block> {
 
 /// A bulleted list whose bullets are blocks of their own is one paragraph per item, each item's
 /// text after its bullet, in every format: not a two-column table of bullets and text. The
-/// Symbol and Wingdings bullets Word writes count, and so does a dash that opens its line.
+/// Symbol and Wingdings bullets Word writes count, and so does a dash that opens its line. Word
+/// gets a bulleted list: the bullet is its numbering's (the character the Symbol bullet shows),
+/// not typed into the text.
 #[test]
 fn a_bulleted_list_is_paragraphs_not_a_table() {
-    for bullet in ["•", "\u{F0B7}", "\u{F0A7}", "\u{2013}"] {
+    for (bullet, shown) in [("•", "•"), ("\u{F0B7}", "•"), ("\u{F0A7}", "▪"), ("\u{2013}", "\u{2013}")] {
         let p = Page { width: 612.0, height: 792.0, blocks: bulleted_list(bullet), ..Page::default() };
         let (found, _) = tables(&p.blocks, &[]);
         assert!(found.is_empty(), "{bullet}: {found:?}");
-        let items = ["the stairs and the landing;", "the shared yard and its gate;", "the bins, every week."].map(|t| format!("{bullet} {t}"));
+        let texts = ["the stairs and the landing;", "the shared yard and its gate;", "the bins, every week."];
+        let items = texts.map(|t| format!("{bullet} {t}"));
         let mut expected = vec!["The tenant looks after:".to_string()];
-        expected.extend(items.iter().cloned());
+        expected.extend(texts.iter().map(|t| t.to_string()));
         expected.push("Rent is paid monthly in advance.".into());
         assert_eq!(word_texts(p.blocks.clone()), expected, "{bullet}");
+        let docx = docx(std::slice::from_ref(&p), "List");
+        let xml = part(&docx, "word/document.xml");
+        assert_eq!(xml.matches("<w:numPr><w:ilvl w:val=\"0\"/><w:numId w:val=\"1\"/></w:numPr>").count(), 3, "one list of three: {xml}");
+        let numbering = part(&docx, "word/numbering.xml");
+        assert!(numbering.contains(&format!("<w:numFmt w:val=\"bullet\"/><w:lvlText w:val=\"{shown}\"/>")), "{numbering}");
         let h = html(std::slice::from_ref(&p), "List");
         assert!(!h.contains("<table>") && items.iter().all(|i| h.contains(&format!("<p>{i}</p>"))), "{bullet}: {h}");
         assert!(!rtf(std::slice::from_ref(&p)).contains("\\trowd"), "{bullet}");
@@ -1441,7 +1463,8 @@ fn a_bullet_is_never_a_table_cell() {
     let (found, _) = tables(&blocks, &[]);
     assert!(found.iter().flat_map(|t| &t.rows).flatten().all(|cell| cell.text != "•"), "{found:?}");
     let paragraphs = word_texts(blocks);
-    for item in ["• apples", "• pears", "• plums"] {
+    // Word draws the bullet (its list's numbering), before the item's text.
+    for item in ["apples", "pears", "plums"] {
         assert!(paragraphs.iter().any(|p| p.starts_with(item)), "{item}: {paragraphs:?}");
     }
 }
@@ -1459,7 +1482,7 @@ fn a_long_bulleted_list_keeps_every_bullet_with_its_item() {
     assert!(found.is_empty(), "{found:?}");
     let paragraphs = word_texts(blocks);
     assert_eq!(paragraphs.len(), 150, "{paragraphs:?}");
-    assert!(paragraphs.iter().enumerate().all(|(n, p)| *p == format!("\u{F0B7} item {n};")), "{paragraphs:?}");
+    assert!(paragraphs.iter().enumerate().all(|(n, p)| *p == format!("item {n};")), "{paragraphs:?}");
 }
 
 #[test]
@@ -1492,6 +1515,7 @@ fn word_writes_arabic_paragraphs_right_to_left_in_reading_order() {
         rotation: 0.0,
         space_around: [false; 2],
         font: String::new(),
+        line_pitch: 0.0,
     };
     // On the page, left to right: "2026", "Law", then the Arabic (right-aligned).
     let blocks = vec![block("2026", 300.0, 326.0, false), block("Law", 329.0, 350.0, false), block("مجلس الشورى", 353.0, 420.0, true)];
@@ -1642,4 +1666,139 @@ fn a_date_line_between_the_title_and_the_subject_is_read_in_its_place() {
     let xml = part(&docx(&[page], "Memo"), "word/document.xml");
     let at = |needle: &str| xml.find(needle).unwrap_or_else(|| panic!("{needle}: {xml}"));
     assert!(at("مذكرة") < at("التاريخ") && at("التاريخ") < at("الموضوع"), "{xml}");
+}
+
+/// Line spacing: a paragraph keeps the distance between its rows' baselines, as an "at least" line
+/// spacing (a taller face on the reader's machine still fits): its own (`line_pitch`, a block of
+/// several rows), or that of its lines when it was joined from one block per line.
+#[test]
+fn word_keeps_a_paragraphs_line_spacing() {
+    let page = |blocks| Page { width: 612.0, height: 792.0, blocks, ..Page::default() };
+    let rows = Block { line_pitch: 18.0, ..line("نص المذكرة في عدة أسطر يملأ عرض العمود", 72.0, 540.0, 640.0) };
+    let rows = Block { rect: [72.0, 604.0, 540.0, 652.0], ..rows };
+    let xml = part(&docx(&[page(vec![rows])], "Memo"), "word/document.xml");
+    assert!(xml.contains("<w:spacing w:before=\"0\" w:after=\"0\" w:line=\"360\" w:lineRule=\"atLeast\"/>"), "{xml}");
+    // Three lines 16 pt apart, each a block of its own, that wrap into one paragraph.
+    let lines = vec![
+        line("The tenant keeps the stairs, the landing and the shared yard clean and", 72.0, 540.0, 700.0),
+        line("free of anything that could block the way out, and reports any damage to", 72.0, 540.0, 684.0),
+        line("the owner within a week.", 72.0, 200.0, 668.0),
+    ];
+    let xml = part(&docx(&[page(lines)], "Lease"), "word/document.xml");
+    assert_eq!(xml.matches("<w:p>").count(), 1, "{xml}");
+    assert!(xml.contains("w:line=\"320\" w:lineRule=\"atLeast\""), "{xml}");
+    // One row: no line spacing of its own.
+    let xml = part(&docx(&[page(vec![line("One line.", 72.0, 140.0, 700.0)])], "One"), "word/document.xml");
+    assert!(!xml.contains("w:line="), "{xml}");
+}
+
+/// Lists in Word: an Arabic numbered list ("1- …") is a Word list numbered `%1-`, its items
+/// right to left, the marker Word's and hanging before the text; a paragraph between two lists
+/// ends the first, and the next starts from its own first number; a bulleted list is another
+/// list. Arabic-Indic numbers (١.) are kept as typed, with a tab to the hang, as Word's numbering
+/// would not draw them as the PDF does.
+#[test]
+fn word_writes_arabic_and_bulleted_lists_as_word_lists() {
+    let at = |text: &str, y: f64| Block { rect: [200.0, y, 540.0, y + 12.0], ..line(text, 0.0, 0.0, 0.0) };
+    let blocks = vec![
+        at("1- البند الأول", 700.0),
+        at("2- البند الثاني", 684.0),
+        at("وعليه نرجو الموافقة.", 650.0),
+        at("3- البند الثالث", 620.0),
+        at("• شاشة عرض", 590.0),
+        at("• كاميرا", 574.0),
+        at("١. أولا", 540.0),
+    ];
+    let p = Page { width: 612.0, height: 792.0, blocks, ..Page::default() };
+    let docx = docx(&[p], "Memo");
+    let xml = part(&docx, "word/document.xml");
+    let para = |needle: &str| xml.split("<w:p>").find(|p| p.contains(needle)).unwrap_or_else(|| panic!("{needle}: {xml}")).to_owned();
+    let num = |needle: &str| para(needle).split("<w:numId w:val=\"").nth(1).and_then(|r| r.split('"').next()).map(str::to_owned);
+    assert_eq!(num("الأول").as_deref(), Some("1"));
+    assert_eq!(num("الثاني").as_deref(), Some("1"), "the list continues");
+    assert_eq!(num("نرجو"), None);
+    assert_eq!(num("الثالث").as_deref(), Some("2"), "a paragraph between ends the list");
+    assert_eq!(num("شاشة").as_deref(), Some("3"));
+    assert_eq!(num("كاميرا").as_deref(), Some("3"));
+    assert_eq!(num("أولا"), None);
+    assert!(!para("الأول").contains("1-") && para("الأول").contains(">البند الأول</w:t>"), "Word draws the number: {}", para("الأول"));
+    assert!(para("الأول").contains("<w:bidi/>") && para("الأول").contains("<w:ind w:left=\"360\" w:hanging=\"360\"/>"), "{}", para("الأول"));
+    assert!(para("أولا").contains(">١.\tأولا</w:t>"), "{}", para("أولا"));
+    let numbering = part(&docx, "word/numbering.xml");
+    assert!(numbering.contains("<w:numFmt w:val=\"decimal\"/><w:lvlText w:val=\"%1-\"/>"), "{numbering}");
+    assert!(
+        numbering.contains("<w:num w:numId=\"2\"><w:abstractNumId w:val=\"0\"/><w:lvlOverride w:ilvl=\"0\"><w:startOverride w:val=\"3\"/>"),
+        "{numbering}"
+    );
+    assert!(numbering.contains("<w:numFmt w:val=\"bullet\"/><w:lvlText w:val=\"•\"/>"), "{numbering}");
+    assert!(part(&docx, "word/_rels/document.xml.rels").contains("Target=\"numbering.xml\""));
+    assert!(part(&docx, "[Content_Types].xml").contains("/word/numbering.xml"));
+    // A document without a list has no numbering part.
+    let plain = docx_page_without_lists();
+    assert!(!String::from_utf8_lossy(&plain).contains("word/numbering.xml"));
+}
+
+fn docx_page_without_lists() -> Vec<u8> {
+    docx(&[page()], "Report")
+}
+
+/// What opens a list item, and what only looks like one.
+#[test]
+fn list_markers_are_told_from_text() {
+    let kind = |t: &str| crate::flow::list_marker(t).map(|m| (m.kind, m.number, t.get(m.text_start..).unwrap_or_default().to_owned()));
+    assert_eq!(kind("1. Scope"), Some((Some(crate::flow::ListKind::Number('.')), 1, "Scope".into())));
+    assert_eq!(kind("12) Fees"), Some((Some(crate::flow::ListKind::Number(')')), 12, "Fees".into())));
+    assert_eq!(kind("3- البند"), Some((Some(crate::flow::ListKind::Number('-')), 3, "البند".into())));
+    assert_eq!(kind("\u{F0B7}\titem"), Some((Some(crate::flow::ListKind::Bullet('•')), 1, "item".into())));
+    assert_eq!(kind("٢. البند"), Some((None, 0, "البند".into())));
+    assert_eq!(kind("أ) البند"), Some((None, 0, "البند".into())));
+    for text in ["1.5 kg", "2026. Year", "i.e. this", "-5 degrees", "12345. x", "", "   "] {
+        assert_eq!(kind(text), None, "{text:?}");
+    }
+}
+
+/// An Arabic paragraph joined from one block per line is read line by line, top to bottom: only
+/// each line's runs are put right to left. Before, the whole paragraph's runs were reversed as if
+/// it were one line, so its last line came first in Word.
+#[test]
+fn a_joined_arabic_paragraph_keeps_its_lines_in_order() {
+    let at = |text: &str, x0: f64, y: f64| Block { rect: [x0, y, 540.0, y + 12.0], ..line(text, 0.0, 0.0, 0.0) };
+    // Three lines set right to left: two full ones, then a short last one, 14 pt apart.
+    let blocks = vec![
+        at("السطر الأول من الفقرة يملأ العرض كله حتى نهايته", 72.0, 700.0),
+        at("والسطر الثاني يكمله إلى الحافة الأخرى أيضا", 72.0, 686.0),
+        at("والأخير.", 470.0, 672.0),
+    ];
+    let paragraphs = word_texts(blocks);
+    assert_eq!(paragraphs, ["السطر الأول من الفقرة يملأ العرض كله حتى نهايته والسطر الثاني يكمله إلى الحافة الأخرى أيضا والأخير."]);
+}
+
+/// A right-to-left list as Word lays one out (boxes from a converted synthetic memo): each item's
+/// marker, a number drawn mark first (`.1`) or a bullet, ends its line on the right, a tab before
+/// the item's text. Word gets each item as one paragraph of a Word list, the number Word's own.
+#[test]
+fn a_right_to_left_list_keeps_each_marker_with_its_item() {
+    let at = |text: &str, x0: f64, x1: f64, top: f64, size: f64| Block {
+        rect: [x0, 792.0 - top - size, x1, 792.0 - top],
+        size,
+        ..line(text, 0.0, 0.0, 0.0)
+    };
+    let blocks = vec![
+        at("وتشمل المتطلبات ما يلي:", 371.9, 522.0, 157.7, 14.0),
+        at(".1", 515.8, 522.0, 187.2, 11.0),
+        at("شاشتان بديلتان للقاعة", 373.9, 504.0, 186.4, 14.0),
+        at(".2", 514.5, 522.0, 205.9, 11.0),
+        at("كاميرا إضافية", 426.8, 504.0, 205.2, 14.0),
+        at("•", 515.5, 522.0, 341.2, 11.0),
+        at("التركيب خارج أوقات الجلسات", 330.6, 504.0, 338.9, 14.0),
+    ];
+    let p = Page { width: 612.0, height: 792.0, blocks, ..Page::default() };
+    let docx = docx(&[p], "Memo");
+    let xml = part(&docx, "word/document.xml");
+    let texts: Vec<String> = word_paragraphs(&xml).into_iter().map(|runs| runs.into_iter().map(|(t, _)| t).collect()).collect();
+    assert_eq!(texts, ["وتشمل المتطلبات ما يلي:", "شاشتان بديلتان للقاعة", "كاميرا إضافية", "التركيب خارج أوقات الجلسات"], "{xml}");
+    assert_eq!(xml.matches("<w:numId w:val=\"1\"/>").count(), 2, "{xml}");
+    assert_eq!(xml.matches("<w:numId w:val=\"2\"/>").count(), 1, "{xml}");
+    let numbering = part(&docx, "word/numbering.xml");
+    assert!(numbering.contains("<w:lvlText w:val=\"%1.\"/>") && numbering.contains("<w:lvlText w:val=\"•\"/>"), "{numbering}");
 }

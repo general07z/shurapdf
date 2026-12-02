@@ -39,7 +39,18 @@ pub use as_rtf::rtf;
 pub use clip::{ClipBuilder, ClipSpan, ClipStyle, ClipText, MAX_CLIP_HTML_BYTES, MAX_CLIP_SPANS, MAX_CLIP_TEXT_BYTES, clip_html, font_family};
 #[cfg(test)]
 use flow::list_item;
-pub use layout::{Block, Cell, Image, Page, Table};
+
+/// Whether `text` opens like a list item: a bullet or a dash, or a number followed by `.`, `)` or
+/// `-` (Arabic-Indic numbers too), then a space.
+pub fn opens_list_item(text: &str) -> bool {
+    flow::list_item(text)
+}
+
+/// Whether `text` reads right to left: more of its letters are Arabic or Hebrew than not.
+pub fn reads_right_to_left(text: &str) -> bool {
+    as_docx::reads_rtl(text)
+}
+pub use layout::{Block, Cell, Image, Page, Table, line_pitch};
 #[cfg(test)]
 use layout::{LOOKUP_STEPS, MAX_COLS, body_size};
 pub(crate) use layout::{Run, flowing_paragraphs, reading_order, tables};

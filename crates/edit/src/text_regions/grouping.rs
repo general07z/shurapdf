@@ -133,7 +133,19 @@ pub(crate) fn group_blocks(lines: &[TextLine]) -> Vec<TextBlock> {
 /// Exporters currently represent a block with one style. Keep their style boundaries until
 /// they support rich runs, while edit selection may encompass the complete visual region.
 /// Dotted-leader entries stay on one row and use the title run's style.
-pub(crate) fn group_reading_blocks(lines: &[TextLine]) -> Vec<TextBlock> {
+/// Each block comes with its rows' boxes ([`crate::ReadingBlocks::row_rects`]), measured in the
+/// lines it was grouped from.
+pub(crate) fn group_reading_blocks(lines: &[TextLine]) -> Vec<(TextBlock, Vec<[f64; 4]>)> {
+    // `group_layout` of `part`, each block with the boxes of its rows (indexes into `part`).
+    fn with_rows(part: &[TextLine]) -> Vec<(TextBlock, Vec<[f64; 4]>)> {
+        group_layout(part, false)
+            .into_iter()
+            .map(|b| {
+                let rows = b.rows.iter().filter_map(|row| row.iter().filter_map(|&i| part.get(i)).map(|l| l.rect).reduce(union)).collect();
+                (b, rows)
+            })
+            .collect()
+    }
     let mut blocks = Vec::new();
     let mut start = 0;
     let mut offset = 0;
@@ -153,16 +165,16 @@ pub(crate) fn group_reading_blocks(lines: &[TextLine]) -> Vec<TextBlock> {
         {
             // Tab leaders are a single reading row, even when the title, dots and page
             // number are separate text objects far apart. Do not merge neighbouring entries.
-            blocks.extend(group_layout(lines.get(start..offset).unwrap_or_default(), false));
+            blocks.extend(with_rows(lines.get(start..offset).unwrap_or_default()));
             let mut line = first.clone();
             line.text = text;
             line.rect = row.iter().map(|line| line.rect).reduce(union).unwrap_or(first.rect);
-            blocks.extend(group_layout(std::slice::from_ref(&line), false));
+            blocks.extend(with_rows(std::slice::from_ref(&line)));
             start = offset + row.len();
         }
         offset += row.len();
     }
-    blocks.extend(group_layout(lines.get(start..).unwrap_or_default(), false));
+    blocks.extend(with_rows(lines.get(start..).unwrap_or_default()));
     blocks
 }
 
