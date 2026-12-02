@@ -633,6 +633,11 @@ pub(crate) fn tables(blocks: &[Block], rules: &[[f64; 4]]) -> (Vec<Table>, Vec<b
     (found, consumed)
 }
 
+/// How far apart (points) two lines may be and still be one edge of a ruled grid: a table drawn with
+/// double borders, or with cell spacing, draws each cell as a box of its own a point or two inside the
+/// table's frame and its neighbours' boxes, so each edge is two lines.
+const GRID_EDGE: f64 = 3.0;
+
 /// Most cells one ruled grid may have; a page of more is read as text.
 const MAX_GRID_CELLS: usize = 20_000;
 
@@ -651,9 +656,10 @@ pub(crate) fn ruled_grids(blocks: &[Block], rules: &[[f64; 4]]) -> (Vec<Table>, 
     if horizontal.len() < 2 || vertical.len() < 2 || horizontal.len().saturating_mul(vertical.len()) > 4_000_000 {
         return (out, used);
     }
-    // Lines that touch (within two points) are one grid.
+    // Lines that touch (within the width of a double border) are one grid.
     let lines: Vec<[f64; 4]> = horizontal.iter().chain(&vertical).copied().collect();
-    let touch = |a: &[f64; 4], b: &[f64; 4]| a[0] - 2.0 <= b[2] && b[0] - 2.0 <= a[2] && a[1] - 2.0 <= b[3] && b[1] - 2.0 <= a[3];
+    let gap = GRID_EDGE;
+    let touch = |a: &[f64; 4], b: &[f64; 4]| a[0] - gap <= b[2] && b[0] - gap <= a[2] && a[1] - gap <= b[3] && b[1] - gap <= a[3];
     let mut group: Vec<usize> = (0..lines.len()).collect();
     fn root(group: &mut [usize], mut i: usize) -> usize {
         while let Some(&p) = group.get(i) {
@@ -711,8 +717,8 @@ fn clustered(mut xs: Vec<f64>, tol: f64) -> Vec<f64> {
 
 /// The table one grid of lines draws ([`ruled_grids`]), marking the blocks it takes in `used`.
 fn grid_table(blocks: &[Block], hs: &[[f64; 4]], vs: &[[f64; 4]], used: &mut [bool]) -> Option<Table> {
-    let xs = clustered(vs.iter().map(|l| (l[0] + l[2]) / 2.0).collect(), 2.0);
-    let mut ys = clustered(hs.iter().map(|l| (l[1] + l[3]) / 2.0).collect(), 2.0);
+    let xs = clustered(vs.iter().map(|l| (l[0] + l[2]) / 2.0).collect(), GRID_EDGE);
+    let mut ys = clustered(hs.iter().map(|l| (l[1] + l[3]) / 2.0).collect(), GRID_EDGE);
     ys.reverse(); // top first
     let (cols, rows) = (xs.len().checked_sub(1)?, ys.len().checked_sub(1)?);
     if cols == 0 || rows == 0 || cols > MAX_COLS || cols * rows > MAX_GRID_CELLS || cols * rows < 2 {
@@ -721,11 +727,11 @@ fn grid_table(blocks: &[Block], hs: &[[f64; 4]], vs: &[[f64; 4]], used: &mut [bo
     // A line at `x` (or `y`) that runs across the middle of a row band (or a column).
     let v_at = |x: f64, top: f64, bottom: f64| {
         let mid = (top + bottom) / 2.0;
-        vs.iter().any(|l| ((l[0] + l[2]) / 2.0 - x).abs() <= 2.0 && l[1] - 1.0 <= mid && l[3] + 1.0 >= mid)
+        vs.iter().any(|l| ((l[0] + l[2]) / 2.0 - x).abs() <= GRID_EDGE && l[1] - 1.0 <= mid && l[3] + 1.0 >= mid)
     };
     let h_at = |y: f64, left: f64, right: f64| {
         let mid = (left + right) / 2.0;
-        hs.iter().any(|l| ((l[1] + l[3]) / 2.0 - y).abs() <= 2.0 && l[0] - 1.0 <= mid && l[2] + 1.0 >= mid)
+        hs.iter().any(|l| ((l[1] + l[3]) / 2.0 - y).abs() <= GRID_EDGE && l[0] - 1.0 <= mid && l[2] + 1.0 >= mid)
     };
     // Cells with no line between them merge: each grid cell's region, as its top-left cell.
     let mut region: Vec<usize> = (0..rows * cols).collect();

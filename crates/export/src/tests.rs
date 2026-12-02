@@ -2103,3 +2103,34 @@ fn a_ruled_grid_is_a_table_with_its_merged_cells_and_the_page_number_stays_at_th
     assert!(page_number.contains("صفحة 1 من 13"), "{xml}");
     assert_eq!(xml.matches("صفحة 1 من 13").count(), 1);
 }
+
+/// The report: a Word table drawn with double borders (each cell a box of its own, a point or two
+/// inside the table's frame and its neighbours' boxes) came out of Word as a table of nine narrow
+/// columns, its text wrapping letter by letter, and the page ran on to a second. Lines within the
+/// width of a double border are one edge: the grid is its four columns and its rows.
+#[test]
+fn a_double_bordered_table_is_one_grid_of_its_cells() {
+    let h = |x0: f64, x1: f64, y: f64| [x0, y - 0.25, x1, y + 0.25];
+    let v = |x: f64, y0: f64, y1: f64| [x - 0.25, y0, x + 0.25, y1];
+    // The frame, 298.6–539.6 wide; inside it, each cell's own box 2 pt in; three rows of 29 pt.
+    let cells = [(300.6, 360.9), (363.4, 419.4), (421.9, 484.2), (486.8, 537.6)];
+    let rows = [(426.0, 397.0), (397.0, 368.0), (368.0, 339.0)];
+    let mut rules = vec![h(298.6, 539.6, 427.0), h(298.6, 539.6, 338.0), v(298.6, 338.0, 427.0), v(539.6, 338.0, 427.0)];
+    for (top, bottom) in rows {
+        for (x0, x1) in cells {
+            rules.extend([h(x0, x1, top - 1.0), h(x0, x1, bottom + 1.0), v(x0, bottom + 1.0, top - 1.0), v(x1, bottom + 1.0, top - 1.0)]);
+        }
+    }
+    let mut blocks = Vec::new();
+    for (r, (top, _)) in rows.iter().enumerate() {
+        for (c, (x0, x1)) in cells.iter().enumerate() {
+            blocks.push(Block { rect: [x0 + 4.0, top - 20.0, x1 - 4.0, top - 8.0], ..line(&format!("خلية {r}{c}"), 0.0, 0.0, 0.0) });
+        }
+    }
+    let (found, consumed) = tables(&blocks, &rules);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].cols.len(), 4, "{:?}", found[0].cols);
+    assert_eq!(found[0].rows.len(), 3);
+    assert!(found[0].rows.iter().all(|r| r.len() == 4 && r.iter().all(|c| c.text.starts_with("خلية"))), "{:?}", found[0].rows);
+    assert!(consumed.iter().all(|c| *c));
+}
