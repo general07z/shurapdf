@@ -162,6 +162,7 @@ fn line_in_reading_order<'a>(runs: &'a [Run<'a>]) -> Vec<(String, &'a Block)> {
 /// edges, `gridSpan` for spanning cells, empty cells for holes. A right-to-left table
 /// ([`Table::rtl`]) is written as Word keeps one (`bidiVisual`): its first column on the right, and
 /// its columns, cells and side borders listed from the right. A centred cell is centred.
+#[cfg(test)]
 pub(crate) fn docx_table(t: &Table) -> String {
     docx_table_in(t, None)
 }
