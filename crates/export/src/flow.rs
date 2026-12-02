@@ -327,12 +327,14 @@ pub(crate) enum ListKind {
     Bullet(char),
     /// A numbered list with ASCII digits and this mark after the number (`.`, `)` or `-`).
     Number(char),
+    /// A list lettered a, b, c (or A, B, C) with this mark after the letter (`)`): a sub-list, often.
+    Letter { upper: bool, mark: char },
 }
 
 /// The marker a list item's text opens with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Marker {
-    /// `None` for a marker kept as typed: Arabic-Indic numbers (١.) and a letter with `)`, which a
+    /// `None` for a marker kept as typed: Arabic-Indic numbers (١.) and an Arabic letter (أ), which a
     /// word processor's numbering would not draw as the PDF does.
     pub(crate) kind: Option<ListKind>,
     /// The item's number (1 for a bullet).
@@ -372,6 +374,11 @@ pub(crate) fn list_marker(text: &str) -> Option<Marker> {
         return matches!(mark, '.' | ')' | '-').then(|| found(Some(ListKind::Number(mark)), number, digits + 1)).flatten();
     }
     let indic: usize = t.chars().take_while(|c| matches!(c, '\u{660}'..='\u{669}' | '\u{6F0}'..='\u{6F9}')).map(char::len_utf8).sum();
+    // One Latin letter and `)`: a lettered item, numbered as the letter's place in the alphabet.
+    if first.is_ascii_alphabetic() && t.get(1..)?.starts_with(')') {
+        let number = u32::from(first.to_ascii_lowercase()) - u32::from('a') + 1;
+        return found(Some(ListKind::Letter { upper: first.is_ascii_uppercase(), mark: ')' }), number, 2);
+    }
     let at = if (1..=6).contains(&indic) {
         indic
     } else if first.is_alphabetic() && t.get(first.len_utf8()..)?.starts_with(')') {
