@@ -141,6 +141,7 @@ fn word_table_cell_widths_follow_the_columns_they_span() {
         font: String::new(),
         centred: false,
         before: 0.0,
+        vmerge: None,
         span,
     };
     let table = Table {
@@ -155,6 +156,7 @@ fn word_table_cell_widths_follow_the_columns_they_span() {
         ],
         ruled: None,
         rtl: false,
+        heights: Vec::new(),
     };
     let xml = docx_table(&table);
     assert!(xml.contains("<w:gridCol w:w=\"1000\"/><w:gridCol w:w=\"2000\"/><w:gridCol w:w=\"3000\"/>"), "{xml}");
@@ -1563,9 +1565,10 @@ fn word_runs_name_the_pdf_font_for_arabic_and_latin_alike() {
         font: "Simplified Arabic".into(),
         centred: false,
         before: 0.0,
+        vmerge: None,
         span: 1,
     };
-    let table = Table { rect: [0.0, 0.0, 100.0, 20.0], cols: vec![0.0], rows: vec![vec![cell]], ruled: None, rtl: false };
+    let table = Table { rect: [0.0, 0.0, 100.0, 20.0], cols: vec![0.0], rows: vec![vec![cell]], ruled: None, rtl: false, heights: Vec::new() };
     assert!(docx_table(&table).contains(fonts));
 }
 
@@ -2036,4 +2039,67 @@ fn rows_at_one_and_a_half_lines_join_and_centred_headings_keep_their_width() {
     let lower = "<w:spacing w:before=\"300\" w:after=\"0\"/>";
     assert!(cell("راجعه").contains(lower) && cell("اعتمده").contains(lower), "{}", cell("راجعه"));
     assert!(xml.contains("<w:tblLayout w:type=\"fixed\"/>"), "the page's widths, not refitted: {xml}");
+}
+
+/// The report: a spreadsheet printed to PDF by Excel (13 pages, each a ruled grid of two columns:
+/// labels on the right, values centred on the left) came out of Word as 354 paragraphs and no table,
+/// and each page's "Page 1 of 13" line at its foot ran on to a page of its own. The grid's lines make
+/// the table: its vertical lines the columns, its horizontal lines the rows, two cells with no line
+/// between them one cell down (`vMerge`); each row keeps its height; a short line under a value (an
+/// underline) is not part of the grid. The page number at the foot is fixed where the page draws it.
+#[test]
+fn a_ruled_grid_is_a_table_with_its_merged_cells_and_the_page_number_stays_at_the_foot() {
+    let h = |x0: f64, x1: f64, y: f64| [x0, y - 0.25, x1, y + 0.25];
+    let v = |x: f64, y0: f64, y1: f64| [x - 0.25, y0, x + 0.25, y1];
+    // Columns 72–423 (values) and 423–540 (labels); rows at 513, 476, 374, 130 and 72. The value
+    // column has no line at 374: its second and third rows are one cell.
+    let mut rules = vec![
+        h(72.0, 423.0, 513.0),
+        h(423.0, 540.0, 513.0),
+        h(72.0, 423.0, 476.0),
+        h(423.0, 540.0, 476.0),
+        h(423.0, 540.0, 374.0),
+        h(72.0, 423.0, 130.0),
+        h(423.0, 540.0, 130.0),
+        h(72.0, 423.0, 72.0),
+        h(423.0, 540.0, 72.0),
+    ];
+    for x in [72.0, 423.0, 540.0] {
+        rules.extend([v(x, 476.0, 513.0), v(x, 374.0, 476.0), v(x, 130.0, 374.0), v(x, 72.0, 130.0)]);
+    }
+    // An underline under the first value: alone, touching no other line.
+    rules.push(h(200.0, 290.0, 492.0));
+    let at = |text: &str, x0: f64, x1: f64, y: f64| Block { rect: [x0, y, x1, y + 12.0], ..line(text, 0.0, 0.0, 0.0) };
+    let blocks = vec![
+        at("الاسم", 470.0, 516.0, 488.0),
+        at("فريق الدعم التقني", 200.0, 290.0, 493.0),
+        at("المهام", 470.0, 516.0, 420.0),
+        at("تركيب الشاشات وصيانتها", 180.0, 310.0, 300.0),
+        at("المدة", 470.0, 516.0, 250.0),
+        at("الملاحظات", 460.0, 516.0, 95.0),
+        at("لا يوجد", 225.0, 270.0, 95.0),
+        // The page number, at the foot under the grid.
+        at("صفحة 1 من 13", 272.0, 340.0, 49.8),
+    ];
+    let p = Page { width: 612.0, height: 792.0, blocks, rules, ..Page::default() };
+    let (found, consumed) = tables(&p.blocks, &p.rules);
+    assert_eq!(found.len(), 1, "{found:?}");
+    let t = &found[0];
+    assert!(t.rtl);
+    assert_eq!(t.rows.len(), 4);
+    assert_eq!(t.heights.iter().map(|h| h.round()).collect::<Vec<_>>(), [37.0, 102.0, 244.0, 58.0]);
+    assert_eq!(t.rows[1][0].vmerge, Some(true), "{:?}", t.rows[1]);
+    assert_eq!(t.rows[1][0].text, "تركيب الشاشات وصيانتها");
+    assert_eq!(t.rows[2][0].vmerge, Some(false), "{:?}", t.rows[2]);
+    assert_eq!(t.rows[0][0].text, "فريق الدعم التقني");
+    assert!(t.rows[0][0].centred);
+    assert!(!consumed[7], "the page number is not a cell");
+
+    let xml = part(&docx(&[p], "Sheet"), "word/document.xml");
+    assert!(xml.contains("<w:vMerge w:val=\"restart\"/>") && xml.contains("<w:vMerge/>"), "{xml}");
+    assert!(xml.contains("<w:trHeight w:val=\"4880\" w:hRule=\"atLeast\"/>"), "{xml}");
+    // The page number: a text box fixed at the foot of the page, not a paragraph of the flow.
+    let page_number = xml.split("<w:txbxContent>").nth(1).unwrap_or_default();
+    assert!(page_number.contains("صفحة 1 من 13"), "{xml}");
+    assert_eq!(xml.matches("صفحة 1 من 13").count(), 1);
 }
