@@ -597,12 +597,21 @@ fn page_rows(page: &Page) -> PageRows {
     let finite = |b: &&Block| b.size.is_finite() && b.size > 0.0 && b.rect.iter().all(|v| v.is_finite());
     PageRows {
         pitches: page.blocks.iter().filter(finite).filter(|b| b.line_pitch > 0.0).map(|b| (b.size, b.line_pitch)).collect(),
+        // A row's glyph height: a one-row block's height, or a block of several rows' height less
+        // its line steps (its rows are its height over its pitch, about).
         glyphs: page
             .blocks
             .iter()
             .filter(finite)
-            .filter(|b| b.line_pitch <= 0.0 && b.rect[3] - b.rect[1] <= b.size * 1.6)
-            .map(|b| (b.size, b.rect[3] - b.rect[1]))
+            .filter_map(|b| {
+                let h = b.rect[3] - b.rect[1];
+                if b.line_pitch <= 0.0 {
+                    return (h <= b.size * 1.6).then_some((b.size, h));
+                }
+                let rows = (h / b.line_pitch).round().max(1.0);
+                let g = h - (rows - 1.0) * b.line_pitch;
+                (g >= b.size * 0.5 && g <= b.size * 2.0).then_some((b.size, g))
+            })
             .collect(),
     }
 }
@@ -906,11 +915,18 @@ pub fn docx_with_language(pages: &[Page], title: &str, language: Option<&str>) -
                         body.push_str("</w:p>");
                     }
                     Item::Table(t) => {
-                        if after_table {
+                        // A table has no space before of its own: the page's gap above it is an empty
+                        // paragraph exactly that tall (which also parts two tables in a row, as Word needs).
+                        let gap = gap_before(t.rect[3], t.rect[1], None);
+                        if gap >= 1.0 {
+                            let twips = (gap * 20.0).round().min(31680.0) as i64;
+                            body.push_str(&format!(
+                                "<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\" w:line=\"{twips}\" w:lineRule=\"exact\"/></w:pPr></w:p>"
+                            ));
+                        } else if after_table {
                             body.push_str("<w:p/>");
                         }
-                        // A table follows its own gap; its rows place themselves. It ends a list.
-                        gap_before(t.rect[3], t.rect[1], None);
+                        // It ends a list.
                         lists.open = None;
                         body.push_str(&docx_table_in(t, Some(column)));
                     }
