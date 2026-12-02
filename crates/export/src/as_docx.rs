@@ -372,15 +372,23 @@ fn section(page: &Page) -> String {
     )
 }
 
-/// The box a flowing page's text and pictures fill, [x0, y0, x1, y1] in points (y up); `None` for
-/// a page with neither.
+/// The box a flowing page's content fills, [x0, y0, x1, y1] in points (y up): across, its text
+/// column (a letterhead or a footer band drawn across the page is not the column, so pictures count
+/// only on a page without text); down, its text and pictures, which flow together. `None` for a page
+/// with neither.
 fn content_box(page: &Page) -> Option<[f64; 4]> {
-    page.blocks
-        .iter()
-        .map(|b| b.rect)
-        .chain(page.images.iter().map(|i| i.rect))
-        .filter(|r| r.iter().all(|v| v.is_finite()) && r[2] > r[0] && r[3] >= r[1])
-        .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])
+    let union = |rects: &mut dyn Iterator<Item = [f64; 4]>| {
+        rects
+            .filter(|r| r.iter().all(|v| v.is_finite()) && r[2] > r[0] && r[3] >= r[1])
+            .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])
+    };
+    let text = union(&mut page.blocks.iter().map(|b| b.rect));
+    let all = union(&mut page.blocks.iter().map(|b| b.rect).chain(page.images.iter().map(|i| i.rect)));
+    // Across: the text's column. Down: everything, as the pictures flow with the text.
+    match (text, all) {
+        (Some(t), Some(a)) => Some([t[0], a[1], t[2], a[3]]),
+        (_, all) => all,
+    }
 }
 
 /// A page's margins in twips (top, right, bottom, left): where its content starts on the PDF page, so
@@ -718,12 +726,27 @@ pub fn docx_with_language(pages: &[Page], title: &str, language: Option<&str>) -
                         if room_for(&media, im) {
                             let n = media.len() + 1;
                             let name = format!("image{n}.{}", im.ext);
-                            // Size on the page, at most the text width.
+                            // Size on the page, at most the page's width less a quarter inch a side.
                             let (w, h) = ((im.rect[2] - im.rect[0]).max(1.0), (im.rect[3] - im.rect[1]).max(1.0));
-                            let k = (text_w / w).min(1.0);
+                            let room = (page.width - 36.0).max(text_w);
+                            let k = if room.is_finite() && room > 0.0 { (room / w).min(1.0) } else { (text_w / w).min(1.0) };
                             let (cx, cy) = (emu(w * k), emu(h * k));
-                            // A picture keeps its place across the column, as a paragraph does.
-                            let ppr = placement(im.rect, column, 12.0, false, gap_before(im.rect[3], im.rect[1], 0.0), 0.0, None);
+                            // A picture keeps its place across the column, as a paragraph does; one
+                            // that reaches past the column (a letterhead) reaches past the margins
+                            // as far, through negative indents.
+                            let before = gap_before(im.rect[3], im.rect[1], 0.0);
+                            let past = [column[0] - im.rect[0], im.rect[2] - column[1]];
+                            let ppr = if past.iter().any(|p| p.is_finite() && *p > 1.0) {
+                                let out = |p: f64| if p.is_finite() { (p.max(0.0) * 20.0).round().min(31680.0) as i64 } else { 0 };
+                                format!(
+                                    "<w:spacing w:before=\"{}\" w:after=\"0\"/><w:ind w:left=\"{}\" w:right=\"{}\"/>",
+                                    out(before).min(2880),
+                                    -out(past[0]),
+                                    -out(past[1])
+                                )
+                            } else {
+                                placement(im.rect, column, 12.0, false, before, 0.0, None)
+                            };
                             lists.open = None;
                             body.push_str(&format!("<w:p><w:pPr>{ppr}</w:pPr><w:r><w:drawing><wp:inline><wp:extent cx=\"{cx}\" cy=\"{cy}\"/>"));
                             body.push_str(&picture_xml(n, &name, (cx, cy), None));

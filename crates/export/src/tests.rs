@@ -1866,3 +1866,31 @@ fn word_writes_nested_lists_on_their_levels() {
         para("البند الثاني")
     );
 }
+
+/// The report: a memo with a letterhead and a footer band drawn across the page came out with a
+/// quarter-inch margin all round, so its justified paragraphs read as centred and its lines as
+/// indented. The side margins are the text's column; the top and bottom are where the text and the
+/// pictures (which flow with it) start and end; a picture wider than the column reaches past the
+/// margins through negative indents, at its own size.
+#[test]
+fn word_takes_its_margins_from_the_text_and_lets_a_letterhead_reach_past_them() {
+    let png = Image {
+        ext: "png",
+        bytes: std::sync::Arc::from(&[0x89u8, b'P', b'N', b'G'][..]),
+        rect: [10.0, 700.0, 602.0, 780.0],
+        size: [592.0, 80.0],
+        rotation: 0.0,
+    };
+    let body = Block {
+        rect: [69.3, 560.0, 540.2, 620.0],
+        line_pitch: 25.0,
+        ..line("نص المذكرة في عدة أسطر يملأ عرض العمود كاملا من الجانبين", 0.0, 0.0, 0.0)
+    };
+    let p = Page { width: 612.0, height: 792.0, blocks: vec![body], images: vec![png], ..Page::default() };
+    let xml = part(&docx(&[p], "Memo"), "word/document.xml");
+    // Sides: 69.3 and 71.8 pt; top: 12 pt above the letterhead, at least a quarter inch.
+    assert!(xml.contains("<w:pgMar w:top=\"360\" w:right=\"1436\" w:bottom=\"1440\" w:left=\"1386\""), "{xml}");
+    assert!(xml.contains("<w:ind w:left=\"-1186\" w:right=\"-1236\"/>"), "the letterhead reaches past both margins: {xml}");
+    assert!(xml.contains("cx=\"7315200\""), "its own width, up to the page less a quarter inch a side (576 pt): {xml}");
+    assert!(xml.contains("<w:jc w:val=\"both\"/>"), "the body fills the column: justified: {xml}");
+}

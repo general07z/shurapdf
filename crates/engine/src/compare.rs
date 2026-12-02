@@ -341,7 +341,9 @@ impl crate::Document {
                     .filter(|(_, b)| !b.text.trim().is_empty())
                     .flat_map(|(k, b)| {
                         let rows: Vec<[f64; 4]> = row_rects.get(k).map(|rows| rows.iter().map(|r| visible_rect(*r)).collect()).unwrap_or_default();
-                        let (bold, italic) = weight_and_slant(&b.base_font);
+                        let (named_bold, italic) = weight_and_slant(&b.base_font);
+                        // The reading's bold also holds Word's synthetic bold (a regular face filled and stroked).
+                        let bold = named_bold || b.bold;
                         // `text` is trimmed; the editor text keeps the source's own spaces.
                         let space_around = [b.editor_text.starts_with(char::is_whitespace), b.editor_text.ends_with(char::is_whitespace)];
                         let block = pdfcraft_export::Block {
