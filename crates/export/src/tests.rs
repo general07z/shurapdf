@@ -1575,9 +1575,9 @@ fn word_keeps_where_each_arabic_paragraph_sits() {
     // less the line's own leading (a fifth of its size), before the subject.
     assert!(ppr("مذكرة").contains("<w:spacing w:before=\"0\" w:after=\"0\"/>"));
     assert!(ppr("الموضوع").contains("<w:spacing w:before=\"272\" w:after=\"0\"/>"), "{}", ppr("الموضوع"));
-    // Margins: 58 pt above the title, 72 pt on each side, 500 pt below the signature line (at most
-    // a third of the page).
-    assert!(xml.contains("<w:pgMar w:top=\"1160\" w:right=\"1440\" w:bottom=\"5280\" w:left=\"1440\""), "{xml}");
+    // Margins: 58 pt above the title and 72 pt on each side, as on the page; below, the memo ends
+    // 500 pt up, which is no margin: an inch, so text added in Word still has the page.
+    assert!(xml.contains("<w:pgMar w:top=\"1160\" w:right=\"1440\" w:bottom=\"1440\" w:left=\"1440\""), "{xml}");
 }
 
 /// An Arabic table: each cell's text sits against the right of its column, so the left edges of a
@@ -1612,4 +1612,34 @@ fn an_arabic_table_is_found_by_its_right_edges_and_written_right_to_left() {
     let texts: Vec<&str> = xml.split("<w:t xml:space=\"preserve\">").skip(1).map(|t| t.split("</w:t>").next().unwrap()).take(3).collect();
     assert_eq!(texts, ["البند", "العدد", "ملاحظات"], "read from the right: {xml}");
     assert!(xml.contains("w:cs=\"Simplified Arabic\""));
+
+    // A memo's subject line, flush with the table's right edge and as wide as two columns, then the
+    // body, then the table: the body between them keeps the subject a paragraph of its own.
+    let mut memo = blocks.clone();
+    // The body is seven rows, too tall for a cell: only its place between them can keep the subject out.
+    memo.push(cell("الموضوع: طلب استبدال عدد من الشاشات", 540.0, 230.0, 800.0));
+    memo.push(Block {
+        rect: [72.0, 715.0, 540.0, 790.0], ..cell("نص المذكرة في عدة أسطر يملأ عرض العمود كاملا", 540.0, 468.0, 715.0)
+    });
+    let (found, consumed) = tables(&memo, &[]);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].rows.len(), 3, "{:?}", found[0].rows);
+    assert!(!consumed[blocks.len()], "the subject stays in the flow");
+}
+
+/// A memo's head: a centred title, the date alone against the left, then the subject on the right
+/// under the title. The date sits between them and is read before the subject, though the subject
+/// is what continues straight down from the title.
+#[test]
+fn a_date_line_between_the_title_and_the_subject_is_read_in_its_place() {
+    let at = |text: &str, rect: [f64; 4]| Block { rect, size: 12.0, ..block(text, 0.0, 0.0, 0.0, 0.0) };
+    let blocks = vec![
+        at("مذكرة داخلية", [200.0, 720.0, 412.0, 734.0]),
+        at("التاريخ: 17 سبتمبر 2026", [72.0, 702.0, 200.0, 714.0]),
+        at("الموضوع: طلب استبدال عدد من الشاشات", [300.0, 682.0, 540.0, 694.0]),
+    ];
+    let page = Page { width: 612.0, height: 792.0, blocks, images: Vec::new(), background: None, rules: Vec::new() };
+    let xml = part(&docx(&[page], "Memo"), "word/document.xml");
+    let at = |needle: &str| xml.find(needle).unwrap_or_else(|| panic!("{needle}: {xml}"));
+    assert!(at("مذكرة") < at("التاريخ") && at("التاريخ") < at("الموضوع"), "{xml}");
 }

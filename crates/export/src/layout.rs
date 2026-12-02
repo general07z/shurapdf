@@ -637,9 +637,12 @@ fn tables_by_left_edges(blocks: &[Block], rules: &[[f64; 4]]) -> (Vec<Table>, Ve
     // Runs of consecutive multi-column rows are tables. Rows on either side of a run that
     // hold a single cell wide enough to span two columns (a header band, a totals row) join
     // the table; other single-column rows (captions, following text) stay paragraphs.
+    // A band is one line: a paragraph of several rows above a table is its text, not its header.
     let spans_run = |edges: &[f64], bi: usize| -> bool {
         let b = &blocks[bi];
-        edges.iter().any(|e| (*e - b.rect[0]).abs() <= COL_TOL) && edges.iter().any(|e| *e > b.rect[0] + COL_TOL && *e < b.rect[2] - COL_TOL)
+        b.rect[3] - b.rect[1] <= b.size * 2.0
+            && edges.iter().any(|e| (*e - b.rect[0]).abs() <= COL_TOL)
+            && edges.iter().any(|e| *e > b.rect[0] + COL_TOL && *e < b.rect[2] - COL_TOL)
     };
     let run_edges = |run: &[Vec<(usize, usize)>]| -> Vec<f64> {
         let mut es: Vec<f64> =
@@ -676,11 +679,33 @@ fn tables_by_left_edges(blocks: &[Block], rules: &[[f64; 4]]) -> (Vec<Table>, Ve
         }
         let end = i; // run = rows[start..end]
         let mut pieces: Vec<Vec<(usize, usize)>> = Vec::new();
-        if start > 0 && rows[start - 1].len() == 1 && spans_run(&run_edges(&rows[start..end]), rows[start - 1][0].1) {
+        // A band joins only the row next to it on the page: a paragraph between them (the body
+        // between a memo's subject line and its table) keeps the band out.
+        let next_to = |above: Option<&Vec<(usize, usize)>>, below: Option<&Vec<(usize, usize)>>| {
+            let edge = |row: Option<&Vec<(usize, usize)>>, f: fn(&Block) -> f64, pick: fn(f64, f64) -> f64, from: f64| {
+                row.map(|r| r.iter().filter_map(|(_, i)| blocks.get(*i)).map(f).fold(from, pick))
+            };
+            let (Some(top), Some(bottom)) = (edge(above, |b| b.rect[1], f64::min, f64::MAX), edge(below, |b| b.rect[3], f64::max, f64::MIN)) else {
+                return false;
+            };
+            !blocks.iter().any(|b| {
+                let middle = (b.rect[1] + b.rect[3]) / 2.0;
+                middle < top && middle > bottom
+            })
+        };
+        if start > 0
+            && rows[start - 1].len() == 1
+            && spans_run(&run_edges(&rows[start..end]), rows[start - 1][0].1)
+            && next_to(rows.get(start - 1), rows.get(start))
+        {
             pieces.push(rows[start - 1].clone());
         }
         pieces.extend(rows[start..end].iter().cloned());
-        if end < rows.len() && rows[end].len() == 1 && spans_run(&run_edges(&rows[start..end]), rows[end][0].1) {
+        if end < rows.len()
+            && rows[end].len() == 1
+            && spans_run(&run_edges(&rows[start..end]), rows[end][0].1)
+            && next_to(end.checked_sub(1).and_then(|i| rows.get(i)), rows.get(end))
+        {
             pieces.push(rows[end].clone());
         }
         flush(&mut pieces, &mut out, &mut consumed, &mut budget);
@@ -776,7 +801,10 @@ pub(crate) fn reading_order<T>(page: &Page, parts: Vec<([f64; 4], f64, T)>) -> V
                     return false;
                 }
                 let rb = parts[r].0;
-                (rb[3] > cb[3] + tol && rb[2].min(cb[2]) > rb[0].max(cb[0])) || beside_left(&cb, &rb)
+                // A line of its own in the gap between the previous item and the continuation (a
+                // memo's date against the far side, under a centred title) is read before it.
+                let in_gap = rb[1] >= cb[3] - tol && rb[3] <= pb[1] + tol && rb[3] - rb[1] <= parts[r].1 * 2.0;
+                (rb[3] > cb[3] + tol && rb[2].min(cb[2]) > rb[0].max(cb[0])) || beside_left(&cb, &rb) || in_gap
             });
             (!blocked).then_some(c)
         });

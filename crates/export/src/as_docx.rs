@@ -364,7 +364,11 @@ fn margins(page: &Page) -> [i64; 4] {
         let (least, most) = (360.min(page / 8), (page / 3).max(1));
         ((pt * 20.0).round().max(0.0) as i64).clamp(least.min(most), most)
     };
-    [twips(page.height - c[3], ph), twips(page.width - c[2], pw), twips(c[1], ph), twips(c[0], pw)]
+    let [top, right, bottom, left] = [twips(page.height - c[3], ph), twips(page.width - c[2], pw), twips(c[1], ph), twips(c[0], pw)];
+    // Where short content ends says nothing of the page's margin: a memo that ends halfway down,
+    // or whose lines all stop short of one side, keeps a margin no wider than the opposite one (or
+    // an inch), so text added in Word still has the page.
+    [top, right.min(left.max(1440)), bottom.min(top.max(1440)), left.min(right.max(1440))]
 }
 
 /// The paragraph properties that place a flowing paragraph whose text fills `rect` as the PDF does,
