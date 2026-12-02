@@ -66,7 +66,7 @@ PR numbers are `general07z/shurapdf` pull requests.
 ### Windows builds
 - A test build's artifact holds the MSI and the signing certificate only; the portable zip comes
   with tagged builds and their releases (owner's request, #86).
-- The setup's first page starts on "Everyone on this computer" (owner's request, 2026-12-02, #93),
+- The setup's first page starts on "Everyone on this computer" (owner's request, 2026-12-02, #92),
   except on an account that already has its own copy: that one starts on "Only for me", the only
   choice its update is allowed in (moving it to Everyone means uninstalling it first).
   `check-install-policy.ps1` checks both first choices at every package build.
