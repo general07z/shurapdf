@@ -15594,3 +15594,24 @@ fn inline_conversions_refuse_office_documents_without_running_libreoffice() {
     assert_eq!(s.convert_to_pdf_inline("notes.txt", &Arc::new(b"hello".to_vec())).unwrap().0, SourceKind::Text);
     assert!(s.as_pdf_inline("scan.jpg", &Arc::new(jpeg_bytes())).unwrap().starts_with(b"%PDF-"));
 }
+
+/// Export to Word names the family of the PDF's font on its text (a subset tag and the `PSMT`
+/// suffix dropped), so the reader's copy of the font draws it rather than Word's default font.
+#[test]
+fn exporting_word_names_the_pdf_font_family() {
+    let body = "BT /F1 12 Tf 72 200 Td (Shura Council) Tj ET";
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 300] >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".to_string(),
+        "<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+TimesNewRomanPSMT /Encoding /WinAnsiEncoding >>".to_string(),
+        format!("<< /Length {} >>\nstream\n{body}\nendstream", body.len()),
+    ];
+    let mut session = Session::new();
+    let id = session.open("font.pdf", None, Arc::new(pdf_of(&objs)), None).unwrap();
+    let doc = session.get(id).unwrap();
+    let pages = doc.export_pages();
+    assert_eq!(pages[0].blocks[0].font, "Times New Roman");
+    // The runs name it (`crates/export` tests read the XML); the document is that page's.
+    assert!(doc.export_office(compare::OfficeFormat::Docx) == pdfcraft_export::docx(&pages, "font"));
+}

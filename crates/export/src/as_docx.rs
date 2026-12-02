@@ -1,7 +1,7 @@
 use super::as_html::language_tag;
-use super::layout::{Block, Image, Item, Page, Run, Table, body_size, items, reading_order};
+use super::layout::{Block, Cell, Image, Item, Page, Run, Table, body_size, items, reading_order};
 use craft_opc::{PackageOut, RT_BASE, RelOut, RelsOut};
-use craft_xml::{Writer, esc};
+use craft_xml::{Writer, esc, esc_attr};
 
 pub(crate) fn core_properties_xml(title: &str) -> Vec<u8> {
     let mut w = Writer::document();
@@ -57,9 +57,15 @@ fn bidi_ppr(rtl: bool) -> &'static str {
 
 /// A formatted text run (shared by paragraphs and table cells). Word applies the complex-script
 /// size, bold and italic (`szCs`, `bCs`, `iCs`) to Arabic and Hebrew, not the plain ones, so both
-/// are written; a run with right-to-left letters is marked `rtl`.
-fn run_xml(text: &str, size: f64, bold: bool, italic: bool, color: [f64; 3]) -> String {
+/// are written; a run with right-to-left letters is marked `rtl`. A named `font` is set for every
+/// script slot (`ascii`, `hAnsi`, `cs`, `eastAsia`): Word draws Arabic in the `cs` font, so naming
+/// only the Latin one would leave Arabic in the default font.
+fn run_xml(text: &str, font: &str, size: f64, bold: bool, italic: bool, color: [f64; 3]) -> String {
     let mut rpr = String::new();
+    if !font.is_empty() {
+        let f = esc_attr(font);
+        rpr.push_str(&format!("<w:rFonts w:ascii=\"{f}\" w:hAnsi=\"{f}\" w:cs=\"{f}\" w:eastAsia=\"{f}\"/>"));
+    }
     if bold {
         rpr.push_str("<w:b/><w:bCs/>");
     }
@@ -120,13 +126,24 @@ fn runs_in_reading_order<'a>(runs: &'a [Run<'a>], rtl: bool) -> Vec<(String, &'a
 /// One Word table: when the page's rules draw its grid, single inside borders and single outer
 /// borders on the edges they rule; explicit absent borders otherwise (alignment alone cannot
 /// prove PDF rules), a grid sized from the detected column
-/// edges, `gridSpan` for spanning cells, empty cells for holes.
+/// edges, `gridSpan` for spanning cells, empty cells for holes. A right-to-left table
+/// ([`Table::rtl`]) is written as Word keeps one (`bidiVisual`): its first column on the right, and
+/// its columns, cells and side borders listed from the right. A centred cell is centred.
 pub(crate) fn docx_table(t: &Table) -> String {
     let mut edges = t.cols.clone();
     edges.push(t.rect[2]);
-    let widths: Vec<i64> = edges.windows(2).map(|w| ((w[1] - w[0]).max(20.0) * 20.0).round().clamp(60.0, 31680.0) as i64).collect();
-    let mut s = String::from("<w:tbl><w:tblPr><w:tblW w:w=\"0\" w:type=\"auto\"/><w:tblBorders>");
-    let [top, left, bottom, right] = t.ruled.unwrap_or_default();
+    let mut widths: Vec<i64> = edges.windows(2).map(|w| ((w[1] - w[0]).max(20.0) * 20.0).round().clamp(60.0, 31680.0) as i64).collect();
+    let [top, mut left, bottom, mut right] = t.ruled.unwrap_or_default();
+    if t.rtl {
+        widths.reverse();
+        // A right-to-left table's start border is its right one, as in a right-to-left paragraph.
+        std::mem::swap(&mut left, &mut right);
+    }
+    let mut s = String::from("<w:tbl><w:tblPr>");
+    if t.rtl {
+        s.push_str("<w:bidiVisual/>");
+    }
+    s.push_str("<w:tblW w:w=\"0\" w:type=\"auto\"/><w:tblBorders>");
     let inside = t.ruled.is_some();
     for (edge, drawn) in [("top", top), ("left", left), ("bottom", bottom), ("right", right), ("insideH", inside), ("insideV", inside)] {
         if drawn {
@@ -143,13 +160,15 @@ pub(crate) fn docx_table(t: &Table) -> String {
     for row in &t.rows {
         s.push_str("<w:tr>");
         let mut column = 0usize;
-        for c in row {
+        let cells: Vec<&Cell> = if t.rtl { row.iter().rev().collect() } else { row.iter().collect() };
+        for c in cells {
             let span = if c.span > 1 { format!("<w:gridSpan w:val=\"{}\"/>", c.span) } else { String::new() };
             let w: i64 = widths.iter().skip(column).take(c.span).sum();
+            let ppr = format!("{}{}", bidi_ppr(reads_rtl(&c.text)), if c.centred { "<w:jc w:val=\"center\"/>" } else { "" });
             s.push_str(&format!(
                 "<w:tc><w:tcPr><w:tcW w:w=\"{w}\" w:type=\"dxa\"/>{span}</w:tcPr><w:p>{}{}</w:p></w:tc>",
-                if reads_rtl(&c.text) { "<w:pPr><w:bidi/></w:pPr>" } else { "" },
-                run_xml(&c.text, c.size, c.bold, c.italic, c.color)
+                if ppr.is_empty() { String::new() } else { format!("<w:pPr>{ppr}</w:pPr>") },
+                run_xml(&c.text, &c.font, c.size, c.bold, c.italic, c.color)
             ));
             column = column.saturating_add(c.span);
         }
@@ -271,7 +290,7 @@ fn positioned_page<'a>(page: &'a Page, media: &mut Vec<(String, &'a Image)>, sha
             "<w:r><w:pict><v:rect id=\"Text{}\" style=\"{style}\" filled=\"f\" stroked=\"f\"><v:textbox inset=\"0,0,0,0\" style=\"mso-fit-shape-to-text:t\"><w:txbxContent><w:p><w:pPr>{}<w:spacing w:before=\"0\" w:after=\"0\"/></w:pPr>{}</w:p></w:txbxContent></v:textbox><w10:wrap type=\"none\"/></v:rect></w:pict></w:r>",
             shape_id,
             bidi_ppr(reads_rtl(&b.text)),
-            run_xml(&b.text, b.size, b.bold, b.italic, b.color)
+            run_xml(&b.text, &b.font, b.size, b.bold, b.italic, b.color)
         ));
     }
     for im in &page.images {
@@ -312,12 +331,71 @@ fn word_page_size(page: &Page) -> (i64, i64) {
 
 fn section(page: &Page) -> String {
     let (pw, ph) = word_page_size(page);
-    let (mx, my) = ((pw / 8).min(1440), (ph / 8).min(1440));
+    let [top, right, bottom, left] = margins(page);
     format!(
-        "<w:sectPr><w:type w:val=\"nextPage\"/><w:pgSz w:w=\"{pw}\" w:h=\"{ph}\"/><w:pgMar w:top=\"{my}\" w:right=\"{mx}\" w:bottom=\"{my}\" w:left=\"{mx}\" w:header=\"{}\" w:footer=\"{}\" w:gutter=\"0\"/></w:sectPr>",
-        my / 2,
-        my / 2
+        "<w:sectPr><w:type w:val=\"nextPage\"/><w:pgSz w:w=\"{pw}\" w:h=\"{ph}\"/><w:pgMar w:top=\"{top}\" w:right=\"{right}\" w:bottom=\"{bottom}\" w:left=\"{left}\" w:header=\"{}\" w:footer=\"{}\" w:gutter=\"0\"/></w:sectPr>",
+        top / 2,
+        bottom / 2
     )
+}
+
+/// The box a flowing page's text and pictures fill, [x0, y0, x1, y1] in points (y up); `None` for
+/// a page with neither.
+fn content_box(page: &Page) -> Option<[f64; 4]> {
+    page.blocks
+        .iter()
+        .map(|b| b.rect)
+        .chain(page.images.iter().map(|i| i.rect))
+        .filter(|r| r.iter().all(|v| v.is_finite()) && r[2] > r[0] && r[3] >= r[1])
+        .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])
+}
+
+/// A page's margins in twips (top, right, bottom, left): where its content starts on the PDF page, so
+/// Word wraps the text in the same column, at least a quarter inch and at most a third of the page;
+/// an eighth of the page (at most an inch) for a page with no content.
+fn margins(page: &Page) -> [i64; 4] {
+    let (pw, ph) = word_page_size(page);
+    let (mx, my) = ((pw / 8).min(1440), (ph / 8).min(1440));
+    // Content past the page's edges says nothing about its margins.
+    let Some(c) = content_box(page).filter(|c| c[0] >= -1.0 && c[1] >= -1.0 && c[2] <= page.width + 1.0 && c[3] <= page.height + 1.0) else {
+        return [my, mx, my, mx];
+    };
+    let twips = |pt: f64, page: i64| {
+        let (least, most) = (360.min(page / 8), (page / 3).max(1));
+        ((pt * 20.0).round().max(0.0) as i64).clamp(least.min(most), most)
+    };
+    [twips(page.height - c[3], ph), twips(page.width - c[2], pw), twips(c[1], ph), twips(c[0], pw)]
+}
+
+/// The paragraph properties that place a flowing paragraph whose text fills `rect` as the PDF does,
+/// within the text column from `column[0]` to `column[1]` (points): `spacing` before it (`before`
+/// points), then from its start edge (the right in a right-to-left paragraph) an indent when it
+/// starts away from the column's edge, and its alignment: justified when it is several rows that fill
+/// the column, centred when it is clear of both edges by about as much, at the end edge when only
+/// that one is reached. Word reads `left`/`right` alignment and indents from the start edge in a
+/// right-to-left paragraph, as it does `start`/`end`.
+fn placement(rect: [f64; 4], column: [f64; 2], size: f64, rtl: bool, before: f64) -> String {
+    let tol = if size.is_finite() { (size * 0.75).clamp(3.0, 12.0) } else { 6.0 };
+    let (left_gap, right_gap) = (rect[0] - column[0], column[1] - rect[2]);
+    let (start, end) = if rtl { (right_gap, left_gap) } else { (left_gap, right_gap) };
+    let rows = size.is_finite() && size > 0.0 && rect[3] - rect[1] > size * 1.6;
+    let twips = |pt: f64| if pt.is_finite() { (pt * 20.0).round().clamp(0.0, 31680.0) as i64 } else { 0 };
+    let mut s = format!("<w:spacing w:before=\"{}\" w:after=\"0\"/>", twips(before).min(2880));
+    if !(start.is_finite() && end.is_finite()) {
+        return s;
+    }
+    if start <= tol && end <= tol {
+        if rows {
+            s.push_str("<w:jc w:val=\"both\"/>");
+        }
+    } else if start > tol && end > tol && (start - end).abs() <= tol {
+        s.push_str("<w:jc w:val=\"center\"/>");
+    } else if end <= tol {
+        s.push_str("<w:jc w:val=\"right\"/>");
+    } else if start > tol {
+        s.push_str(&format!("<w:ind w:left=\"{}\"/>", twips(start)));
+    }
+    s
 }
 
 /// The page colour of a Word document: Word has one background for the whole document, so it
@@ -369,7 +447,17 @@ pub fn docx_with_language(pages: &[Page], title: &str, language: Option<&str>) -
     let mut shape_id = 0usize;
     for (page_index, page) in pages.iter().enumerate() {
         let (pw, _) = word_page_size(page);
-        let text_w = (pw - 2 * (pw / 8).min(1440)) as f64 / 20.0;
+        let [_, right_margin, _, left_margin] = margins(page);
+        let text_w = (pw - left_margin - right_margin) as f64 / 20.0;
+        // The text column on the PDF page, in points, and the bottom of what was placed last (y up),
+        // which the gap before the next paragraph is measured from.
+        let column = [left_margin as f64 / 20.0, page.width - right_margin as f64 / 20.0];
+        let mut last_bottom: Option<f64> = None;
+        let mut gap_before = |top: f64, bottom: f64, size: f64| {
+            let gap = last_bottom.map_or(0.0, |b| b - top - size * 0.2);
+            last_bottom = Some(bottom);
+            if gap.is_finite() { gap.max(0.0) } else { 0.0 }
+        };
         if positioned(page) {
             body.push_str(&positioned_page(page, &mut media, &mut shape_id));
             after_table = false;
@@ -383,12 +471,16 @@ pub fn docx_with_language(pages: &[Page], title: &str, language: Option<&str>) -
                             _ => "",
                         };
                         let rtl = reads_rtl(&runs.iter().map(|r| r.text.as_str()).collect::<String>());
-                        body.push_str("<w:p>");
-                        if !style.is_empty() || rtl {
-                            body.push_str(&format!("<w:pPr>{style}{}</w:pPr>", bidi_ppr(rtl)));
-                        }
+                        let rect = runs
+                            .iter()
+                            .map(|r| r.block.rect)
+                            .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])
+                            .unwrap_or_default();
+                        let size = runs.iter().map(|r| r.block.size).find(|s| s.is_finite()).unwrap_or(12.0);
+                        let before = gap_before(rect[3], rect[1], size);
+                        body.push_str(&format!("<w:p><w:pPr>{style}{}{}</w:pPr>", bidi_ppr(rtl), placement(rect, column, size, rtl, before)));
                         for (text, block) in runs_in_reading_order(runs, rtl) {
-                            body.push_str(&run_xml(&text, block.size, block.bold, block.italic, block.color));
+                            body.push_str(&run_xml(&text, &block.font, block.size, block.bold, block.italic, block.color));
                         }
                         body.push_str("</w:p>");
                     }
@@ -396,6 +488,8 @@ pub fn docx_with_language(pages: &[Page], title: &str, language: Option<&str>) -
                         if after_table {
                             body.push_str("<w:p/>");
                         }
+                        // A table follows its own gap; its rows place themselves.
+                        gap_before(t.rect[3], t.rect[1], 0.0);
                         body.push_str(&docx_table(t));
                     }
                     Item::Img(im) => {
@@ -406,7 +500,9 @@ pub fn docx_with_language(pages: &[Page], title: &str, language: Option<&str>) -
                             let (w, h) = ((im.rect[2] - im.rect[0]).max(1.0), (im.rect[3] - im.rect[1]).max(1.0));
                             let k = (text_w / w).min(1.0);
                             let (cx, cy) = (emu(w * k), emu(h * k));
-                            body.push_str(&format!("<w:p><w:r><w:drawing><wp:inline><wp:extent cx=\"{cx}\" cy=\"{cy}\"/>"));
+                            // A picture keeps its place across the column, as a paragraph does.
+                            let ppr = placement(im.rect, column, 12.0, false, gap_before(im.rect[3], im.rect[1], 0.0));
+                            body.push_str(&format!("<w:p><w:pPr>{ppr}</w:pPr><w:r><w:drawing><wp:inline><wp:extent cx=\"{cx}\" cy=\"{cy}\"/>"));
                             body.push_str(&picture_xml(n, &name, (cx, cy), None));
                             body.push_str("</wp:inline></w:drawing></w:r></w:p>");
                             media.push((name, im));
