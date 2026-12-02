@@ -274,6 +274,8 @@ impl crate::Document {
                         let space_around = [b.editor_text.starts_with(char::is_whitespace), b.editor_text.ends_with(char::is_whitespace)];
                         pdfcraft_export::Block {
                             space_around,
+                            // The family Word and the other formats name (`Simplified Arabic`).
+                            font: pdfcraft_export::font_family(&b.base_font).into_iter().next().unwrap_or_default(),
                             text: b.text,
                             rect: visible_rect(b.rect),
                             size: b.size * unit,

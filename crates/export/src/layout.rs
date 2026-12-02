@@ -18,6 +18,10 @@ pub struct Block {
     /// which `text` leaves out. A block that continues this one on its line is a run of the same
     /// paragraph, and these say whether a space separates them (#4158).
     pub space_around: [bool; 2],
+    /// The font family the text is set in (`Simplified Arabic` for a subset `/BaseFont` such as
+    /// `ABCDEF+SimplifiedArabic`); empty when the PDF names none. Office formats name it on the
+    /// text so the reader's copy of the font draws it, not their default font.
+    pub font: String,
 }
 
 /// An image of a page.
@@ -58,6 +62,10 @@ pub struct Cell {
     pub italic: bool,
     /// Text fill colour as sRGB components in 0..=1.
     pub color: [f64; 3],
+    /// The cell's font family, as [`Block::font`].
+    pub font: String,
+    /// The text sits in the middle of its cell (a header, a number column), clear of both sides.
+    pub centred: bool,
     pub span: usize,
 }
 
@@ -72,6 +80,10 @@ pub struct Table {
     /// writers draw the inside borders; it holds which outer edges (top, left, bottom, right) the
     /// lines also draw, as only those get a border.
     pub ruled: Option<[bool; 4]>,
+    /// A right-to-left table (Arabic, Hebrew): its columns were found by the right edges of their
+    /// text, and it reads from the right. `cols` and every row stay in page order, left to right,
+    /// for the formats that place cells as drawn; Word writes it right to left (`bidiVisual`).
+    pub rtl: bool,
 }
 
 /// What goes into the output, in order.
@@ -383,6 +395,52 @@ fn ruled(blocks: &[Block], rules: &[[f64; 4]], rows: &[Vec<usize>], edges: &[f64
 /// are a table only when `rules` (the page's ruled lines) draw its grid. Returns the tables and,
 /// per block, whether a table consumed it (so `items` can drop it from the paragraph flow).
 pub(crate) fn tables(blocks: &[Block], rules: &[[f64; 4]]) -> (Vec<Table>, Vec<bool>) {
+    // Right-to-left cells sit against the right of their column, so their left edges don't line up:
+    // where most cell text reads right to left, the columns are found on the page mirrored, by the
+    // right edges, and the tables turned back to page order. Left edges are the fallback.
+    let (rtl, ltr) = blocks
+        .iter()
+        .filter(|b| is_cell_like(b))
+        .fold((0usize, 0usize), |(r, l), b| if super::as_docx::reads_rtl(&b.text) { (r + 1, l) } else { (r, l + 1) });
+    if rtl > ltr {
+        let mirror = |r: &[f64; 4]| [-r[2], r[1], -r[0], r[3]];
+        let mirrored: Vec<Block> = blocks.iter().map(|b| Block { rect: mirror(&b.rect), ..b.clone() }).collect();
+        let mirrored_rules: Vec<[f64; 4]> = rules.iter().map(mirror).collect();
+        let (found, consumed) = tables_by_left_edges(&mirrored, &mirrored_rules);
+        if !found.is_empty() {
+            return (found.into_iter().map(unmirrored).collect(), consumed);
+        }
+    }
+    tables_by_left_edges(blocks, rules)
+}
+
+/// A table found on the mirrored page ([`tables`]) in page order: columns and cells left to right,
+/// a short row padded on its left (the end it reads to), left and right borders swapped.
+fn unmirrored(t: Table) -> Table {
+    let mut bounds = t.cols.clone();
+    bounds.push(t.rect[2]);
+    let n = t.cols.len();
+    // Mirrored column i spans [bounds[i], bounds[i + 1]]; on the page, column j from the left is
+    // mirrored column n - 1 - j, whose left edge is -bounds[n - j].
+    let cols: Vec<f64> = (0..n).filter_map(|j| bounds.get(n - j).map(|b| -b)).collect();
+    let rows = t
+        .rows
+        .into_iter()
+        .map(|mut row| {
+            let used: usize = row.iter().map(|c| c.span).sum();
+            row.reverse();
+            let pad = n.saturating_sub(used);
+            let empty =
+                Cell { text: String::new(), size: 11.0, bold: false, italic: false, color: [0.0; 3], font: String::new(), centred: false, span: 1 };
+            std::iter::repeat_n(empty, pad).chain(row).collect()
+        })
+        .collect();
+    let ruled = t.ruled.map(|[top, left, bottom, right]| [top, right, bottom, left]);
+    Table { rect: [-t.rect[2], t.rect[1], -t.rect[0], t.rect[3]], cols, rows, ruled, rtl: true }
+}
+
+/// [`tables`] by the left edges of the cells' text.
+fn tables_by_left_edges(blocks: &[Block], rules: &[[f64; 4]]) -> (Vec<Table>, Vec<bool>) {
     let mut budget = RULE_BUDGET;
     let mut consumed = vec![false; blocks.len()];
     // A list's bullets are not cells: beside their items' text they read as a two-column table.
@@ -478,6 +536,7 @@ pub(crate) fn tables(blocks: &[Block], rules: &[[f64; 4]]) -> (Vec<Table>, Vec<b
             return;
         }
         let mut rows_out = Vec::new();
+        let mut row_sources: Vec<Vec<Vec<usize>>> = Vec::new();
         let mut slots: Vec<Option<(Cell, Vec<usize>)>> = vec![None; ncols];
         for row in run.drain(..) {
             for slot in slots.iter_mut() {
@@ -487,7 +546,16 @@ pub(crate) fn tables(blocks: &[Block], rules: &[[f64; 4]]) -> (Vec<Table>, Vec<b
                 let b = &blocks[bi];
                 let Some(slot) = edges.iter().position(|e| (*e - b.rect[0]).abs() <= COL_TOL) else { continue };
                 let span = edges[slot + 1..].iter().filter(|e| **e > b.rect[0] + COL_TOL && **e < b.rect[2] - COL_TOL).count() + 1;
-                let cell = Cell { text: b.text.trim().to_string(), size: b.size, bold: b.bold, italic: b.italic, color: b.color, span };
+                let cell = Cell {
+                    text: b.text.trim().to_string(),
+                    size: b.size,
+                    bold: b.bold,
+                    italic: b.italic,
+                    color: b.color,
+                    font: b.font.clone(),
+                    centred: false,
+                    span,
+                };
                 match slots.get_mut(slot) {
                     Some(Some((c, sources))) => {
                         c.text.push(' ');
@@ -499,13 +567,15 @@ pub(crate) fn tables(blocks: &[Block], rules: &[[f64; 4]]) -> (Vec<Table>, Vec<b
                 }
             }
             let mut materialized = Vec::with_capacity(ncols);
+            // The blocks each emitted cell holds, for its alignment below.
+            let mut held: Vec<Vec<usize>> = Vec::with_capacity(ncols);
             let mut column = 0;
             while column < ncols {
                 match slots.get_mut(column).and_then(Option::take) {
                     Some((mut cell, sources)) => {
                         // A spanning cell can skip later slots. Only consume source blocks
                         // when their text is emitted, leaving covered text in paragraph flow.
-                        for bi in sources {
+                        for &bi in &sources {
                             if let Some(taken) = consumed.get_mut(bi) {
                                 *taken = true;
                             }
@@ -513,17 +583,30 @@ pub(crate) fn tables(blocks: &[Block], rules: &[[f64; 4]]) -> (Vec<Table>, Vec<b
                         cell.span = cell.span.min(ncols - column).max(1);
                         column += cell.span;
                         materialized.push(cell);
+                        held.push(sources);
                     }
                     None => {
                         column += 1;
-                        materialized.push(Cell { text: String::new(), size: 11.0, bold: false, italic: false, color: [0.0; 3], span: 1 });
+                        materialized.push(Cell {
+                            text: String::new(),
+                            size: 11.0,
+                            bold: false,
+                            italic: false,
+                            color: [0.0; 3],
+                            font: String::new(),
+                            centred: false,
+                            span: 1,
+                        });
+                        held.push(Vec::new());
                     }
                 }
             }
             while materialized.last().is_some_and(|cell| cell.text.is_empty()) && materialized.iter().any(|cell| cell.span > 1) {
                 materialized.pop();
+                held.pop();
             }
             rows_out.push(materialized);
+            row_sources.push(held);
         }
         let rect = [
             edges[0],
@@ -531,14 +614,35 @@ pub(crate) fn tables(blocks: &[Block], rules: &[[f64; 4]]) -> (Vec<Table>, Vec<b
             right,
             used.iter().map(|&i| blocks[i].rect[3]).fold(f64::MIN, f64::max),
         ];
-        out.push(Table { rect, cols: edges, rows: rows_out, ruled: frame });
+        // A cell's text clear of both sides of its column span, by about as much on each, is centred.
+        let mut bounds = edges.clone();
+        bounds.push(right);
+        for (row, sources) in rows_out.iter_mut().zip(&row_sources) {
+            let mut column = 0usize;
+            for (cell, src) in row.iter_mut().zip(sources) {
+                let (Some(&x0), Some(&x1)) = (bounds.get(column), bounds.get(column.saturating_add(cell.span))) else { break };
+                column = column.saturating_add(cell.span);
+                let Some(text) =
+                    src.iter().filter_map(|&i| blocks.get(i)).map(|b| [b.rect[0], b.rect[2]]).reduce(|a, b| [a[0].min(b[0]), a[1].max(b[1])])
+                else {
+                    continue;
+                };
+                let (before, after) = (text[0] - x0, x1 - COL_TOL - text[1]);
+                let tol = (cell.size * 0.75).clamp(3.0, 12.0);
+                cell.centred = before > tol && after > tol && (before - after).abs() <= tol;
+            }
+        }
+        out.push(Table { rect, cols: edges, rows: rows_out, ruled: frame, rtl: false });
     };
     // Runs of consecutive multi-column rows are tables. Rows on either side of a run that
     // hold a single cell wide enough to span two columns (a header band, a totals row) join
     // the table; other single-column rows (captions, following text) stay paragraphs.
+    // A band is one line: a paragraph of several rows above a table is its text, not its header.
     let spans_run = |edges: &[f64], bi: usize| -> bool {
         let b = &blocks[bi];
-        edges.iter().any(|e| (*e - b.rect[0]).abs() <= COL_TOL) && edges.iter().any(|e| *e > b.rect[0] + COL_TOL && *e < b.rect[2] - COL_TOL)
+        b.rect[3] - b.rect[1] <= b.size * 2.0
+            && edges.iter().any(|e| (*e - b.rect[0]).abs() <= COL_TOL)
+            && edges.iter().any(|e| *e > b.rect[0] + COL_TOL && *e < b.rect[2] - COL_TOL)
     };
     let run_edges = |run: &[Vec<(usize, usize)>]| -> Vec<f64> {
         let mut es: Vec<f64> =
@@ -575,11 +679,33 @@ pub(crate) fn tables(blocks: &[Block], rules: &[[f64; 4]]) -> (Vec<Table>, Vec<b
         }
         let end = i; // run = rows[start..end]
         let mut pieces: Vec<Vec<(usize, usize)>> = Vec::new();
-        if start > 0 && rows[start - 1].len() == 1 && spans_run(&run_edges(&rows[start..end]), rows[start - 1][0].1) {
+        // A band joins only the row next to it on the page: a paragraph between them (the body
+        // between a memo's subject line and its table) keeps the band out.
+        let next_to = |above: Option<&Vec<(usize, usize)>>, below: Option<&Vec<(usize, usize)>>| {
+            let edge = |row: Option<&Vec<(usize, usize)>>, f: fn(&Block) -> f64, pick: fn(f64, f64) -> f64, from: f64| {
+                row.map(|r| r.iter().filter_map(|(_, i)| blocks.get(*i)).map(f).fold(from, pick))
+            };
+            let (Some(top), Some(bottom)) = (edge(above, |b| b.rect[1], f64::min, f64::MAX), edge(below, |b| b.rect[3], f64::max, f64::MIN)) else {
+                return false;
+            };
+            !blocks.iter().any(|b| {
+                let middle = (b.rect[1] + b.rect[3]) / 2.0;
+                middle < top && middle > bottom
+            })
+        };
+        if start > 0
+            && rows[start - 1].len() == 1
+            && spans_run(&run_edges(&rows[start..end]), rows[start - 1][0].1)
+            && next_to(rows.get(start - 1), rows.get(start))
+        {
             pieces.push(rows[start - 1].clone());
         }
         pieces.extend(rows[start..end].iter().cloned());
-        if end < rows.len() && rows[end].len() == 1 && spans_run(&run_edges(&rows[start..end]), rows[end][0].1) {
+        if end < rows.len()
+            && rows[end].len() == 1
+            && spans_run(&run_edges(&rows[start..end]), rows[end][0].1)
+            && next_to(end.checked_sub(1).and_then(|i| rows.get(i)), rows.get(end))
+        {
             pieces.push(rows[end].clone());
         }
         flush(&mut pieces, &mut out, &mut consumed, &mut budget);
@@ -675,7 +801,10 @@ pub(crate) fn reading_order<T>(page: &Page, parts: Vec<([f64; 4], f64, T)>) -> V
                     return false;
                 }
                 let rb = parts[r].0;
-                (rb[3] > cb[3] + tol && rb[2].min(cb[2]) > rb[0].max(cb[0])) || beside_left(&cb, &rb)
+                // A line of its own in the gap between the previous item and the continuation (a
+                // memo's date against the far side, under a centred title) is read before it.
+                let in_gap = rb[1] >= cb[3] - tol && rb[3] <= pb[1] + tol && rb[3] - rb[1] <= parts[r].1 * 2.0;
+                (rb[3] > cb[3] + tol && rb[2].min(cb[2]) > rb[0].max(cb[0])) || beside_left(&cb, &rb) || in_gap
             });
             (!blocked).then_some(c)
         });

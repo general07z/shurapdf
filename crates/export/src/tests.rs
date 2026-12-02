@@ -12,6 +12,7 @@ fn varied_page(n: usize) -> Page {
             color: [(i % 256) as f64 / 255.0, (i / 256 % 256) as f64 / 255.0, 0.5],
             rotation: 0.0,
             space_around: [false; 2],
+            font: String::new(),
         })
         .collect();
     Page { width: 612.0, height: 792.0, blocks, images: Vec::new(), background: None, rules: Vec::new() }
@@ -53,6 +54,7 @@ fn page() -> Page {
         color: [0.0; 3],
         rotation: 0.0,
         space_around: [false; 2],
+        font: String::new(),
     };
     Page {
         width: 612.0,
@@ -128,7 +130,16 @@ fn word_does_not_invent_borders_for_aligned_invoice_fields() {
 
 #[test]
 fn word_table_cell_widths_follow_the_columns_they_span() {
-    let cell = |text: &str, span| Cell { text: text.into(), size: 11.0, bold: false, italic: false, color: [0.0; 3], span };
+    let cell = |text: &str, span| Cell {
+        text: text.into(),
+        size: 11.0,
+        bold: false,
+        italic: false,
+        color: [0.0; 3],
+        font: String::new(),
+        centred: false,
+        span,
+    };
     let table = Table {
         rect: [0.0, 0.0, 300.0, 100.0],
         cols: vec![0.0, 50.0, 150.0],
@@ -140,6 +151,7 @@ fn word_table_cell_widths_follow_the_columns_they_span() {
             vec![cell("First", 1)],
         ],
         ruled: None,
+        rtl: false,
     };
     let xml = docx_table(&table);
     assert!(xml.contains("<w:gridCol w:w=\"1000\"/><w:gridCol w:w=\"2000\"/><w:gridCol w:w=\"3000\"/>"), "{xml}");
@@ -177,6 +189,7 @@ fn word_overlap_does_not_consume_invoice_body_space() {
         color: [0.8; 3],
         rotation: 0.0,
         space_around: [false; 2],
+        font: String::new(),
     });
     p.images = page().images;
     let xml = part(&docx(&[p], "Invoice"), "word/document.xml");
@@ -319,6 +332,7 @@ fn word_opens_text_with_control_characters_and_long_pages() {
         color: [0.0; 3],
         rotation: 0.0,
         space_around: [false; 2],
+        font: String::new(),
     });
     let xml = part(&docx(&[p.clone()], "Receipt\u{1}"), "word/document.xml");
     assert!(xml.contains(">Total 4.50\tGBP</w:t>"), "{xml}");
@@ -386,6 +400,7 @@ fn rtf_escapes_and_sizes() {
         color: [0.0; 3],
         rotation: 0.0,
         space_around: [false; 2],
+        font: String::new(),
     });
     let r = rtf(&[p]);
     assert!(r.starts_with("{\\rtf1") && r.ends_with('}'));
@@ -446,6 +461,7 @@ fn table_page() -> Page {
         color: [0.0; 3],
         rotation: 0.0,
         space_around: [false; 2],
+        font: String::new(),
     };
     Page {
         width: 612.0,
@@ -470,6 +486,7 @@ fn table_page() -> Page {
                 color: [0.0; 3],
                 rotation: 0.0,
                 space_around: [false; 2],
+                font: String::new(),
             },
         ],
         images: Vec::new(),
@@ -541,6 +558,7 @@ fn a_staircase_of_blocks_is_not_a_huge_table() {
                 color: [0.0; 3],
                 rotation: 0.0,
                 space_around: [false; 2],
+                font: String::new(),
             }
         })
         .collect();
@@ -569,6 +587,7 @@ fn word_opens_tables_up_to_its_column_limit() {
                         color: [0.0; 3],
                         rotation: 0.0,
                         space_around: [false; 2],
+                        font: String::new(),
                     }
                 })
             })
@@ -584,7 +603,17 @@ fn word_opens_tables_up_to_its_column_limit() {
 }
 
 fn block(t: &str, x0: f64, y0: f64, x1: f64, y1: f64) -> Block {
-    Block { text: t.into(), rect: [x0, y0, x1, y1], size: 12.0, bold: false, italic: false, color: [0.0; 3], rotation: 0.0, space_around: [false; 2] }
+    Block {
+        text: t.into(),
+        rect: [x0, y0, x1, y1],
+        size: 12.0,
+        bold: false,
+        italic: false,
+        color: [0.0; 3],
+        rotation: 0.0,
+        space_around: [false; 2],
+        font: String::new(),
+    }
 }
 
 /// #2806: a sentence whose link is set in another colour or font runs on as separate blocks
@@ -705,6 +734,7 @@ fn two_column_body_text_is_not_mistaken_for_a_table() {
         color: [0.0; 3],
         rotation: 0.0,
         space_around: [false; 2],
+        font: String::new(),
     };
     let p = Page {
         width: 612.0,
@@ -949,6 +979,7 @@ fn markdown_escapes_markup_and_keeps_emphasis_and_tables() {
         color: [0.0; 3],
         rotation: 0.0,
         space_around: [false; 2],
+        font: String::new(),
     };
     let p = Page {
         width: 612.0,
@@ -1007,6 +1038,7 @@ fn two_column_and_turned_text_export_in_reading_order() {
         color: [0.0; 3],
         rotation: 0.0,
         space_around: [false; 2],
+        font: String::new(),
     };
     let columns = Page {
         width: 595.0,
@@ -1045,6 +1077,7 @@ fn two_column_and_turned_text_export_in_reading_order() {
         color: [0.0; 3],
         rotation: -90.0,
         space_around: [false; 2],
+        font: String::new(),
     };
     let rotated = Page {
         width: 792.0,
@@ -1458,13 +1491,14 @@ fn word_writes_arabic_paragraphs_right_to_left_in_reading_order() {
         color: [0.0; 3],
         rotation: 0.0,
         space_around: [false; 2],
+        font: String::new(),
     };
     // On the page, left to right: "2026", "Law", then the Arabic (right-aligned).
     let blocks = vec![block("2026", 300.0, 326.0, false), block("Law", 329.0, 350.0, false), block("مجلس الشورى", 353.0, 420.0, true)];
     let arabic_page = Page { width: 612.0, height: 792.0, blocks, images: Vec::new(), background: None, rules: Vec::new() };
     let xml = part(&docx(&[arabic_page], "Arabic"), "word/document.xml");
     let para = xml.split("<w:p>").find(|p| p.contains("مجلس")).expect("the Arabic paragraph");
-    assert!(para.starts_with("<w:pPr><w:bidi/></w:pPr>"), "{para}");
+    assert!(para.starts_with("<w:pPr><w:bidi/>"), "{para}");
     let texts: Vec<&str> = para.split("<w:t xml:space=\"preserve\">").skip(1).map(|t| t.split("</w:t>").next().unwrap()).collect();
     assert_eq!(texts, ["مجلس الشورى ", "2026 ", "Law"], "reading order: {para}");
     let arabic = para.split("<w:r>").find(|r| r.contains("مجلس")).unwrap();
@@ -1475,4 +1509,137 @@ fn word_writes_arabic_paragraphs_right_to_left_in_reading_order() {
     // A Latin paragraph is untouched: no bidi, runs in page order.
     let xml = part(&docx(&[page()], "Report"), "word/document.xml");
     assert!(!xml.contains("<w:bidi/>") && !xml.contains("<w:rtl/>"));
+}
+
+/// The report: a Council memo exported to Word came out in Word's default font. Each run names
+/// the PDF's font in every script slot (Word sets Arabic in the complex-script one, `cs`), in
+/// paragraphs and table cells alike; a block whose PDF names no font leaves the choice to Word,
+/// and a name is escaped like any other text.
+#[test]
+fn word_runs_name_the_pdf_font_for_arabic_and_latin_alike() {
+    let named = |text: &str, x0: f64, y0: f64, font: &str| Block { font: font.into(), ..block(text, x0, y0, x0 + 120.0, y0 + 12.0) };
+    let blocks =
+        vec![named("مجلس الشورى 2026", 300.0, 700.0, "Simplified Arabic"), named("Plain", 72.0, 600.0, ""), named("A&B", 72.0, 500.0, "A\"&<B")];
+    let page = Page { width: 612.0, height: 792.0, blocks, images: Vec::new(), background: None, rules: Vec::new() };
+    let xml = part(&docx(&[page], "Memo"), "word/document.xml");
+    let run = |needle: &str| xml.split("<w:r>").find(|r| r.contains(needle)).unwrap_or_else(|| panic!("{needle}: {xml}")).to_owned();
+    let arabic = run("مجلس");
+    let fonts = "<w:rFonts w:ascii=\"Simplified Arabic\" w:hAnsi=\"Simplified Arabic\" w:cs=\"Simplified Arabic\" w:eastAsia=\"Simplified Arabic\"/>";
+    assert!(arabic.starts_with(&format!("<w:rPr>{fonts}")), "rFonts comes first in rPr: {arabic}");
+    assert!(!run("Plain").contains("rFonts"));
+    assert!(run("A&amp;B").contains("w:cs=\"A&quot;&amp;&lt;B\""));
+
+    let cell = Cell {
+        text: "عدد".into(),
+        size: 11.0,
+        bold: false,
+        italic: false,
+        color: [0.0; 3],
+        font: "Simplified Arabic".into(),
+        centred: false,
+        span: 1,
+    };
+    let table = Table { rect: [0.0, 0.0, 100.0, 20.0], cols: vec![0.0], rows: vec![vec![cell]], ruled: None, rtl: false };
+    assert!(docx_table(&table).contains(fonts));
+}
+
+/// The report: a Council memo exported to Word lost its layout. Each paragraph keeps its place in
+/// the page's text column, read from its start edge (the right for Arabic): a centred title is
+/// centred, a date against the left of an Arabic page is at its end edge, a body of several rows
+/// filling the column is justified, a signature line away from the edge is indented, and a line
+/// against the right is left to the paragraph's own (right) alignment. The margins are where the
+/// content sits on the PDF page, and the space between paragraphs is kept before each.
+#[test]
+fn word_keeps_where_each_arabic_paragraph_sits() {
+    let at = |text: &str, rect: [f64; 4]| Block { font: "Simplified Arabic".into(), rect, size: 12.0, ..block(text, 0.0, 0.0, 0.0, 0.0) };
+    // The column runs from 72 to 540 on a 612 pt wide page.
+    let blocks = vec![
+        at("مذكرة داخلية", [250.0, 720.0, 362.0, 734.0]),                         // centred
+        at("التاريخ: 17 سبتمبر 2026", [72.0, 690.0, 200.0, 704.0]),               // left: the end of an Arabic line
+        at("الموضوع: طلب", [460.0, 660.0, 540.0, 674.0]),                         // right: the start
+        at("نص المذكرة في عدة أسطر يملأ عرض العمود", [72.0, 560.0, 540.0, 640.0]), // justified
+        at("أعده", [300.0, 500.0, 400.0, 514.0]),                                 // 140 pt from the right edge
+    ];
+    let page = Page { width: 612.0, height: 792.0, blocks, images: Vec::new(), background: None, rules: Vec::new() };
+    let xml = part(&docx(&[page], "Memo"), "word/document.xml");
+    let ppr = |needle: &str| {
+        let para = xml.split("<w:p>").find(|p| p.contains(needle)).unwrap_or_else(|| panic!("{needle}: {xml}"));
+        para.split("</w:pPr>").next().unwrap_or_default().to_owned()
+    };
+    assert!(ppr("مذكرة").contains("<w:jc w:val=\"center\"/>"), "{}", ppr("مذكرة"));
+    assert!(ppr("التاريخ").contains("<w:jc w:val=\"right\"/>"), "the end edge of a right-to-left line: {}", ppr("التاريخ"));
+    assert!(!ppr("الموضوع").contains("<w:jc") && !ppr("الموضوع").contains("<w:ind"), "{}", ppr("الموضوع"));
+    assert!(ppr("نص المذكرة").contains("<w:jc w:val=\"both\"/>"), "{}", ppr("نص المذكرة"));
+    assert!(ppr("أعده").contains("<w:ind w:left=\"2800\"/>"), "indented from the right, its start: {}", ppr("أعده"));
+    // Space before: none for the first paragraph; 30 pt of page between the date and the subject,
+    // less the line's own leading (a fifth of its size), before the subject.
+    assert!(ppr("مذكرة").contains("<w:spacing w:before=\"0\" w:after=\"0\"/>"));
+    assert!(ppr("الموضوع").contains("<w:spacing w:before=\"272\" w:after=\"0\"/>"), "{}", ppr("الموضوع"));
+    // Margins: 58 pt above the title and 72 pt on each side, as on the page; below, the memo ends
+    // 500 pt up, which is no margin: an inch, so text added in Word still has the page.
+    assert!(xml.contains("<w:pgMar w:top=\"1160\" w:right=\"1440\" w:bottom=\"1440\" w:left=\"1440\""), "{xml}");
+}
+
+/// An Arabic table: each cell's text sits against the right of its column, so the left edges of a
+/// column don't line up. Its columns are found by their right edges; Word gets a right-to-left
+/// table whose first column is the rightmost, and every format keeps the cells in page order.
+#[test]
+fn an_arabic_table_is_found_by_its_right_edges_and_written_right_to_left() {
+    let cell = |text: &str, x1: f64, width: f64, y: f64| Block {
+        font: "Simplified Arabic".into(),
+        rect: [x1 - width, y, x1, y + 12.0],
+        size: 11.0,
+        ..block(text, 0.0, 0.0, 0.0, 0.0)
+    };
+    // Columns end at 540 (item), 380 (count) and 240 (notes); widths differ row to row.
+    let mut blocks = Vec::new();
+    for (row, y) in [(["البند", "العدد", "ملاحظات"], 700.0), (["شاشة عرض كبيرة", "2", "بديل"], 680.0), (["كاميرا", "4", "إضافة جديدة للقاعة"], 660.0)]
+    {
+        for ((text, x1), width) in row.iter().zip([540.0, 380.0, 240.0]).zip([90.0 - y / 20.0, 40.0 + y / 30.0, 70.0 - y / 40.0]) {
+            blocks.push(cell(text, x1, if text.chars().count() < 3 { 8.0 } else { width + text.chars().count() as f64 * 2.0 }, y));
+        }
+    }
+    let (found, consumed) = tables(&blocks, &[]);
+    assert_eq!(found.len(), 1, "{found:?}");
+    let t = &found[0];
+    assert!(t.rtl);
+    assert!(consumed.iter().all(|c| *c));
+    let first_row: Vec<&str> = t.rows[0].iter().map(|c| c.text.as_str()).collect();
+    assert_eq!(first_row, ["ملاحظات", "العدد", "البند"], "page order, left to right");
+    assert!((t.rect[2] - 540.0).abs() < 4.0, "{:?}", t.rect);
+    let xml = docx_table(t);
+    assert!(xml.starts_with("<w:tbl><w:tblPr><w:bidiVisual/>"), "{xml}");
+    let texts: Vec<&str> = xml.split("<w:t xml:space=\"preserve\">").skip(1).map(|t| t.split("</w:t>").next().unwrap()).take(3).collect();
+    assert_eq!(texts, ["البند", "العدد", "ملاحظات"], "read from the right: {xml}");
+    assert!(xml.contains("w:cs=\"Simplified Arabic\""));
+
+    // A memo's subject line, flush with the table's right edge and as wide as two columns, then the
+    // body, then the table: the body between them keeps the subject a paragraph of its own.
+    let mut memo = blocks.clone();
+    // The body is seven rows, too tall for a cell: only its place between them can keep the subject out.
+    memo.push(cell("الموضوع: طلب استبدال عدد من الشاشات", 540.0, 230.0, 800.0));
+    memo.push(Block {
+        rect: [72.0, 715.0, 540.0, 790.0], ..cell("نص المذكرة في عدة أسطر يملأ عرض العمود كاملا", 540.0, 468.0, 715.0)
+    });
+    let (found, consumed) = tables(&memo, &[]);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].rows.len(), 3, "{:?}", found[0].rows);
+    assert!(!consumed[blocks.len()], "the subject stays in the flow");
+}
+
+/// A memo's head: a centred title, the date alone against the left, then the subject on the right
+/// under the title. The date sits between them and is read before the subject, though the subject
+/// is what continues straight down from the title.
+#[test]
+fn a_date_line_between_the_title_and_the_subject_is_read_in_its_place() {
+    let at = |text: &str, rect: [f64; 4]| Block { rect, size: 12.0, ..block(text, 0.0, 0.0, 0.0, 0.0) };
+    let blocks = vec![
+        at("مذكرة داخلية", [200.0, 720.0, 412.0, 734.0]),
+        at("التاريخ: 17 سبتمبر 2026", [72.0, 702.0, 200.0, 714.0]),
+        at("الموضوع: طلب استبدال عدد من الشاشات", [300.0, 682.0, 540.0, 694.0]),
+    ];
+    let page = Page { width: 612.0, height: 792.0, blocks, images: Vec::new(), background: None, rules: Vec::new() };
+    let xml = part(&docx(&[page], "Memo"), "word/document.xml");
+    let at = |needle: &str| xml.find(needle).unwrap_or_else(|| panic!("{needle}: {xml}"));
+    assert!(at("مذكرة") < at("التاريخ") && at("التاريخ") < at("الموضوع"), "{xml}");
 }
