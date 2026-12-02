@@ -597,13 +597,25 @@ fn word_lang(tag: &str) -> String {
     format!("<w:lang {attribute}=\"{}\"/>", esc(tag))
 }
 
+/// A list item paragraph, as [`list_item`] reads it.
+#[derive(Clone, Copy)]
+struct ListItem {
+    /// The marker's kind, `None` for one kept as typed.
+    kind: Option<ListKind>,
+    number: u32,
+    /// How far the marker starts from the column's start edge (points): the item's level.
+    at: f64,
+    /// The indent of the text and the hang of the marker (twips).
+    hanging: (i64, i64),
+}
+
 /// A paragraph that is a list item: its marker's kind (`None` for one kept as typed), number, how
 /// far its marker starts from the column's start edge (points: its level), and the indent of its
 /// text and the hang of its marker (twips). A numbered or bulleted item loses its
 /// marker from `ordered` (Word draws it); one kept as typed has a tab after it, to the hang. The
 /// hang is how far the text starts after the marker on the page when they are runs of their own,
 /// a quarter inch otherwise.
-fn list_item(ordered: &mut Vec<(String, &Block)>, rect: [f64; 4], column: [f64; 2], rtl: bool) -> Option<(Option<ListKind>, u32, f64, (i64, i64))> {
+fn list_item(ordered: &mut Vec<(String, &Block)>, rect: [f64; 4], column: [f64; 2], rtl: bool) -> Option<ListItem> {
     let (first, first_block) = ordered.first().map(|(t, b)| (t.clone(), *b))?;
     // A number marker drawn alone in a right-to-left line shows its mark first (`.1`): read it as typed.
     let first = match number_marker(first_block) {
@@ -637,7 +649,7 @@ fn list_item(ordered: &mut Vec<(String, &Block)>, rect: [f64; 4], column: [f64; 
             }
         }
     }
-    Some((marker.kind, marker.number, marker_at, (indent, hang)))
+    Some(ListItem { kind: marker.kind, number: marker.number, at: marker_at, hanging: (indent, hang) })
 }
 
 /// A Word document (.docx, Office Open XML). Ordinary pages flow as paragraphs and tables;
@@ -692,7 +704,7 @@ pub fn docx_with_language(pages: &[Page], title: &str, language: Option<&str>) -
                         let mut ordered = runs_in_reading_order(runs, rtl);
                         let item = if *lvl == 0 { list_item(&mut ordered, rect, column, rtl) } else { None };
                         let numbering = match item {
-                            Some((kind, number, at, _)) => match lists.item(kind, number, at, size) {
+                            Some(ListItem { kind, number, at, .. }) => match lists.item(kind, number, at, size) {
                                 Some((id, level)) => format!("<w:numPr><w:ilvl w:val=\"{level}\"/><w:numId w:val=\"{id}\"/></w:numPr>"),
                                 // A sub-item whose marker stays typed: the list goes on after it.
                                 None => String::new(),
@@ -702,7 +714,7 @@ pub fn docx_with_language(pages: &[Page], title: &str, language: Option<&str>) -
                                 String::new()
                             }
                         };
-                        let hanging = item.map(|(_, _, _, hanging)| hanging);
+                        let hanging = item.map(|i| i.hanging);
                         body.push_str(&format!(
                             "<w:p><w:pPr>{style}{numbering}{}{}</w:pPr>",
                             bidi_ppr(rtl),
