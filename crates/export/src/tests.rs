@@ -1595,10 +1595,10 @@ fn word_keeps_where_each_arabic_paragraph_sits() {
     assert!(!ppr("الموضوع").contains("<w:jc") && !ppr("الموضوع").contains("<w:ind"), "{}", ppr("الموضوع"));
     assert!(ppr("نص المذكرة").contains("<w:jc w:val=\"both\"/>"), "{}", ppr("نص المذكرة"));
     assert!(ppr("أعده").contains("<w:ind w:left=\"2800\"/>"), "indented from the right, its start: {}", ppr("أعده"));
-    // Space before: none for the first paragraph; 30 pt of page between the date and the subject,
-    // less the line's own leading (a fifth of its size), before the subject.
+    // Space before: none for the first paragraph; before the subject, the 30 pt from the bottom of
+    // the date's row to the bottom of the subject's, less the height Word gives its line (1.2 × 12 pt).
     assert!(ppr("مذكرة").contains("<w:spacing w:before=\"0\" w:after=\"0\"/>"));
-    assert!(ppr("الموضوع").contains("<w:spacing w:before=\"272\" w:after=\"0\"/>"), "{}", ppr("الموضوع"));
+    assert!(ppr("الموضوع").contains("<w:spacing w:before=\"312\" w:after=\"0\"/>"), "{}", ppr("الموضوع"));
     // Margins: 58 pt above the title and 72 pt on each side, as on the page; below, the memo ends
     // 500 pt up, which is no margin: an inch, so text added in Word still has the page.
     assert!(xml.contains("<w:pgMar w:top=\"1160\" w:right=\"1440\" w:bottom=\"1440\" w:left=\"1440\""), "{xml}");
@@ -1893,4 +1893,79 @@ fn word_takes_its_margins_from_the_text_and_lets_a_letterhead_reach_past_them() 
     assert!(xml.contains("<w:ind w:left=\"-1186\" w:right=\"-1236\"/>"), "the letterhead reaches past both margins: {xml}");
     assert!(xml.contains("cx=\"7315200\""), "its own width, up to the page less a quarter inch a side (576 pt): {xml}");
     assert!(xml.contains("<w:jc w:val=\"both\"/>"), "the body fills the column: justified: {xml}");
+}
+
+/// The report: a memo's paragraphs of one line, 25 pt apart on the page as Word sets Tajawal at
+/// 12 pt, each came out of Export to Word with 10.7 pt of space before it, the gap between their
+/// glyphs: every paragraph moved down, and the page ran over. The space before is the step from row
+/// to row less the line height Word gives it, the pitch of the page's paragraphs of several rows in
+/// that size, which a paragraph of one row takes as its own line spacing too. A picture far below
+/// (a footer band) keeps its whole gap, past the two inches it was once capped at.
+#[test]
+fn word_stacks_one_line_paragraphs_as_the_page_does() {
+    let at = |text: &str, top: f64, rows: usize| Block {
+        rect: [69.3, 792.0 - top - 12.0 - 25.0 * (rows - 1) as f64, 540.0, 792.0 - top],
+        line_pitch: if rows > 1 { 25.0 } else { 0.0 },
+        ..line(text, 0.0, 0.0, 0.0)
+    };
+    let blocks = vec![at("نص المذكرة في عدة أسطر يملأ عرض العمود كاملا", 235.8, 3), at("السطر التالي", 310.8, 1), at("وسطر آخر", 335.8, 1)];
+    let footer = Image {
+        ext: "png",
+        bytes: std::sync::Arc::from(&[0x89u8, b'P', b'N', b'G'][..]),
+        rect: [10.0, 10.0, 602.0, 82.0],
+        size: [592.0, 72.0],
+        rotation: 0.0,
+    };
+    let p = Page { width: 612.0, height: 792.0, blocks, images: vec![footer], ..Page::default() };
+    let xml = part(&docx(&[p], "Memo"), "word/document.xml");
+    let ppr = |needle: &str| {
+        xml.split("<w:p>")
+            .find(|p| p.contains(needle))
+            .unwrap_or_else(|| panic!("{needle}: {xml}"))
+            .split("</w:pPr>")
+            .next()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    for needle in ["السطر التالي", "وسطر آخر"] {
+        assert!(ppr(needle).contains("<w:spacing w:before=\"0\" w:after=\"0\" w:line=\"500\" w:lineRule=\"atLeast\"/>"), "{needle}: {}", ppr(needle));
+    }
+    // The footer: 362.2 pt below the last row, far more than two inches.
+    let picture = xml.split("<w:p>").find(|p| p.contains("<w:drawing>")).unwrap_or_default();
+    assert!(picture.contains("<w:spacing w:before=\"7244\""), "{picture}");
+}
+
+/// The report (the owner's memo, by its boxes): a paragraph whose first row opens with a regular
+/// word and a bold phrase, read as blocks of their own beside the paragraph's, came out of Word as
+/// two paragraphs, the shared row taking two; three signature blocks side by side came out one
+/// under another, three times their height. The lead-in joins its paragraph, first in reading
+/// order; the signature blocks are a borderless table of one row, right to left.
+#[test]
+fn a_lead_in_joins_its_paragraph_and_signature_blocks_stay_side_by_side() {
+    let at = |text: &str, x0: f64, x1: f64, top: f64, bottom: f64, size: f64, bold: bool| Block {
+        rect: [x0, 792.0 - bottom, x1, 792.0 - top],
+        size,
+        bold,
+        line_pitch: if bottom - top > size * 1.6 { 25.0 } else { 0.0 },
+        ..line(text, 0.0, 0.0, 0.0)
+    };
+    let blocks = vec![
+        // The space after "وعليه" is in the source, beside it: the reader marks it (`space_around`).
+        Block { space_around: [false, true], ..at("وعليه", 372.7, 540.1, 396.0, 408.0, 12.0, false) },
+        at("يرجى التكرم بالموافقة", 123.5, 372.4, 396.0, 408.0, 12.0, true),
+        at("على ما ورد أعلاه وذلك وفق الإجراءات المعتمدة لدى المجلس في هذا الشأن", 69.3, 540.2, 396.0, 458.1, 12.0, false),
+        at("أعده موظف القسم", 416.6, 507.9, 646.2, 675.7, 13.0, false),
+        at("راجعه رئيس القسم", 282.0, 330.3, 661.2, 690.5, 13.0, false),
+        at("اعتمده مدير الإدارة", 122.8, 177.4, 661.2, 690.5, 13.0, false),
+    ];
+    let p = Page { width: 612.0, height: 792.0, blocks, ..Page::default() };
+    let xml = part(&docx(&[p], "Memo"), "word/document.xml");
+    let texts: Vec<String> = word_paragraphs(&xml).into_iter().map(|runs| runs.into_iter().map(|(t, _)| t).collect()).collect();
+    let lead = texts.iter().find(|t| t.contains("وعليه")).unwrap_or_else(|| panic!("{texts:?}"));
+    assert!(lead.starts_with("وعليه يرجى التكرم بالموافقة على ما ورد"), "one paragraph, the lead-in first: {texts:?}");
+    let table = xml.split("<w:tbl>").nth(1).unwrap_or_else(|| panic!("the signature blocks are a table: {xml}"));
+    assert!(table.starts_with("<w:tblPr><w:bidiVisual/>"), "{table}");
+    let cells: Vec<&str> = table.split("<w:t xml:space=\"preserve\">").skip(1).map(|t| t.split("</w:t>").next().unwrap()).collect();
+    assert_eq!(cells, ["أعده موظف القسم", "راجعه رئيس القسم", "اعتمده مدير الإدارة"], "read from the right");
+    assert!(!texts.iter().any(|t| t.contains("أعده") || t.contains("اعتمده")), "not paragraphs too: {texts:?}");
 }

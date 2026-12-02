@@ -238,6 +238,17 @@ fn continued_from(blocks: &[Block]) -> Vec<Option<usize>> {
     from
 }
 
+/// Whether the source had a word space between `left` and `right`, two runs side by side in page
+/// order. [`Block::space_around`] is in reading order: in right-to-left text the space after a run
+/// is on its left, so between them is `right`'s space after and `left`'s space before.
+fn spaced_between(left: &Block, right: &Block) -> bool {
+    if super::as_docx::reads_rtl(&left.text) && super::as_docx::reads_rtl(&right.text) {
+        right.space_around[1] || left.space_around[0]
+    } else {
+        left.space_around[1] || right.space_around[0]
+    }
+}
+
 /// A gap between two runs wider than this (as a fraction of the font size) is a word space the
 /// text left out. It is the gap the reading-block grouping uses for the same purpose.
 const WORD_GAP: f64 = 0.12;
@@ -292,7 +303,7 @@ pub(crate) fn paragraphs<'a>(blocks: &'a [Block], skip: &[bool]) -> Vec<Vec<Run<
                 if let Some(prev) = runs.last_mut()
                     && !prev.text.ends_with(char::is_whitespace)
                     && !b.text.starts_with(char::is_whitespace)
-                    && (prev.block.space_around[1] || b.space_around[0] || b.rect[0] - prev.block.rect[2] > b.size * WORD_GAP)
+                    && (spaced_between(prev.block, b) || b.rect[0] - prev.block.rect[2] > b.size * WORD_GAP)
                 {
                     prev.text.push(' ');
                 }
@@ -306,7 +317,150 @@ pub(crate) fn paragraphs<'a>(blocks: &'a [Block], skip: &[bool]) -> Vec<Vec<Run<
 /// [`paragraphs`] as the flowing writers lay them out, top to bottom: a paragraph that wraps onto
 /// the next line is joined to it (`flow::join_wrapped`). `body` is the body text size.
 pub(crate) fn flowing_paragraphs<'a>(blocks: &'a [Block], skip: &[bool], body: f64) -> Vec<Vec<Run<'a>>> {
-    super::flow::join_wrapped(paragraphs(blocks, skip), |runs| para_level(runs, body))
+    super::flow::join_wrapped(lead_ins_joined(paragraphs(blocks, skip)), |runs| para_level(runs, body))
+}
+
+/// Paragraphs whose first row opens with a run in another style (a bold lead-in such as "Subject:"),
+/// read as a block of its own beside the paragraph's block, joined to that paragraph: the lead-in
+/// is one row on the paragraph's first row, at the same start edge (the right in right-to-left
+/// text), and the paragraph has more rows. Word set them as one paragraph; as two, each row they
+/// share would take two.
+fn lead_ins_joined<'a>(paras: Vec<Vec<Run<'a>>>) -> Vec<Vec<Run<'a>>> {
+    // Runs on one row only (one style, or a regular word and a bold one running on): a lead-in, if a
+    // paragraph starts beside it.
+    let lead = |p: &[Run]| {
+        let one_row = |r: &Run| r.block.size.is_finite() && r.block.rect[3] - r.block.rect[1] <= r.block.size * 1.6;
+        !p.is_empty() && p.iter().all(one_row) && p.windows(2).all(|w| super::flow::on_one_line(w[0].block.rect, w[1].block.rect))
+    };
+    let rtl = |p: &[Run]| super::as_docx::reads_rtl(&p.iter().map(|r| r.text.as_str()).collect::<String>());
+    let mut into: Vec<Option<usize>> = vec![None; paras.len()];
+    let mut taken = vec![false; paras.len()];
+    for (i, p) in paras.iter().enumerate() {
+        if !lead(p) {
+            continue;
+        }
+        // The lead-in's box: its runs together.
+        let Some(l) = p.iter().map(|r| r.block.rect).reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]) else {
+            continue;
+        };
+        let size = p.first().map_or(12.0, |r| r.block.size);
+        let tol = (size * 0.5).max(1.0);
+        let host = paras.iter().enumerate().position(|(j, q)| {
+            let Some(b) = q.first().map(|r| r.block) else { return false };
+            j != i
+                && !taken[j]
+                && into[j].is_none()
+                && b.rect[3] - b.rect[1] > b.size * 1.6
+                && (b.rect[3] - l[3]).abs() <= tol
+                && rtl(p) == rtl(q)
+                && if rtl(q) { (b.rect[2] - l[2]).abs() <= 2.0 } else { (b.rect[0] - l[0]).abs() <= 2.0 }
+        });
+        if let Some(j) = host {
+            into[i] = Some(j);
+            taken[j] = true;
+        }
+    }
+    let mut leads: Vec<Option<Vec<Run<'a>>>> = (0..paras.len()).map(|_| None).collect();
+    let mut kept: Vec<Option<Vec<Run<'a>>>> = Vec::with_capacity(paras.len());
+    for (i, p) in paras.into_iter().enumerate() {
+        match into.get(i).copied().flatten() {
+            Some(j) => {
+                if let Some(slot) = leads.get_mut(j) {
+                    *slot = Some(p);
+                }
+                kept.push(None);
+            }
+            None => kept.push(Some(p)),
+        }
+    }
+    kept.into_iter()
+        .enumerate()
+        .filter_map(|(j, p)| {
+            let mut p = p?;
+            if let Some(mut lead) = leads.get_mut(j).and_then(Option::take) {
+                // Page order, left to right, with the word space between them: a right-to-left
+                // lead-in is right of its paragraph, a left-to-right one left of it.
+                if rtl(&p) {
+                    if let Some(last) = p.first_mut().filter(|r| !r.text.ends_with(' ')) {
+                        last.text.push(' ');
+                    }
+                    p.extend(lead);
+                } else {
+                    if let Some(first) = lead.first_mut().filter(|r| !r.text.ends_with(' ')) {
+                        first.text.push(' ');
+                    }
+                    lead.extend(p);
+                    p = lead;
+                }
+            }
+            Some(p)
+        })
+        .collect()
+}
+
+/// Short blocks set side by side on the same rows, apart from each other (the signature blocks at
+/// the foot of a letter: a name and a title in each column), as a borderless table of one row, so
+/// they stay side by side rather than one under another. At least two blocks, one of them of
+/// several rows, each no more than five rows' height, starting on one row (or a row apart), two sizes or more apart,
+/// and with no text under them. They are marked in `consumed`.
+pub(crate) fn side_by_side(blocks: &[Block], consumed: &mut [bool]) -> Vec<Table> {
+    let open = |i: usize, b: &Block| {
+        !consumed.get(i).copied().unwrap_or(true) && is_cell_like(b) && b.rotation.abs() <= 0.1 && b.size.is_finite() && b.size > 0.0
+    };
+    let mut order: Vec<usize> = blocks.iter().enumerate().filter(|(i, b)| open(*i, b)).map(|(i, _)| i).collect();
+    order.sort_by(|a, b| blocks[*b].rect[3].total_cmp(&blocks[*a].rect[3]));
+    let mut used = vec![false; blocks.len()];
+    let mut out = Vec::new();
+    for &i in &order {
+        if used[i] {
+            continue;
+        }
+        let a = &blocks[i];
+        // Starting on the same row, or a row apart: a column whose block opens with a label above
+        // its name starts a row higher than the others.
+        let mut group: Vec<usize> = order.iter().copied().filter(|&j| !used[j] && (blocks[j].rect[3] - a.rect[3]).abs() <= a.size * 1.6).collect();
+        group.sort_by(|x, y| blocks[*x].rect[0].total_cmp(&blocks[*y].rect[0]));
+        let apart = group.windows(2).all(|w| blocks[w[1]].rect[0] - blocks[w[0]].rect[2] >= 2.0 * blocks[w[0]].size.max(blocks[w[1]].size));
+        let rows = group.iter().any(|&j| blocks[j].rect[3] - blocks[j].rect[1] > blocks[j].size * 1.6);
+        // Signature blocks end their columns; the top paragraphs of a page set in two columns have
+        // more text under them, and are read column by column instead.
+        let last = group.iter().all(|&j| {
+            let m = &blocks[j];
+            !blocks.iter().enumerate().any(|(k, b)| k != j && b.rect[3] < m.rect[1] && b.rect[2].min(m.rect[2]) > b.rect[0].max(m.rect[0]))
+        });
+        if group.len() < 2 || group.len() > MAX_COLS || !apart || !rows || !last {
+            continue;
+        }
+        let cells: Vec<Cell> = group
+            .iter()
+            .map(|&j| {
+                let b = &blocks[j];
+                Cell {
+                    text: b.text.trim().to_string(),
+                    size: b.size,
+                    bold: b.bold,
+                    italic: b.italic,
+                    color: b.color,
+                    font: b.font.clone(),
+                    centred: false,
+                    span: 1,
+                }
+            })
+            .collect();
+        let rect = group
+            .iter()
+            .map(|&j| blocks[j].rect)
+            .fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |r, b| [r[0].min(b[0]), r[1].min(b[1]), r[2].max(b[2]), r[3].max(b[3])]);
+        let rtl = cells.iter().filter(|c| super::as_docx::reads_rtl(&c.text)).count() * 2 > cells.len();
+        for &j in &group {
+            used[j] = true;
+            if let Some(c) = consumed.get_mut(j) {
+                *c = true;
+            }
+        }
+        out.push(Table { rect, cols: group.iter().map(|&j| blocks[j].rect[0]).collect(), rows: vec![cells], ruled: None, rtl });
+    }
+    out
 }
 
 /// A paragraph's heading level: the lowest of its runs', so body text that runs on after a bold
@@ -858,7 +1012,8 @@ pub(crate) fn items(pages: &[Page]) -> Vec<Item<'_>> {
         if i > 0 {
             out.push(Item::PageBreak);
         }
-        let (tables, consumed) = tables(&p.blocks, &p.rules);
+        let (mut tables, mut consumed) = tables(&p.blocks, &p.rules);
+        tables.extend(side_by_side(&p.blocks, &mut consumed));
         // A paragraph sits where its first run does: its other runs follow along its line and the
         // lines it wraps onto.
         let mut parts: Vec<([f64; 4], f64, Item)> = flowing_paragraphs(&p.blocks, &consumed, body)
