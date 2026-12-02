@@ -258,6 +258,10 @@ pub(crate) fn join_wrapped<'a>(mut paras: Vec<Vec<Run<'a>>>, level: impl Fn(&[Ru
     if right <= left {
         return paras;
     }
+    // The line pitch of the page's paragraphs of several rows, by size: in a paragraph set at 1.5
+    // lines, the rows are further apart than the gap a paragraph break would otherwise need.
+    let pitches: Vec<(f64, f64)> =
+        paras.iter().flatten().map(|r| r.block).filter(|b| b.line_pitch > 0.0 && b.size.is_finite()).map(|b| (b.size, b.line_pitch)).collect();
     // Top to bottom, then left to right, by each paragraph's first run.
     paras.sort_by(|a, b| {
         let top_left = |p: &[Run]| p.first().map_or([0.0; 2], |r| [r.block.rect[3], r.block.rect[0]]);
@@ -269,7 +273,7 @@ pub(crate) fn join_wrapped<'a>(mut paras: Vec<Vec<Run<'a>>>, level: impl Fn(&[Ru
     for para in paras {
         let lvl = level(&para);
         match out.last_mut() {
-            Some((prev, 0)) if lvl == 0 && wraps_into(prev, &para, [left, right]) => {
+            Some((prev, 0)) if lvl == 0 && wraps_into(prev, &para, [left, right], &pitches) => {
                 // The line break was a word space, unless the line ends in a hyphen; the hyphen
                 // stays, as it may belong to the word ("well-known"). Chinese and Japanese text
                 // wraps between characters, with no space.
@@ -293,31 +297,44 @@ pub(crate) fn join_wrapped<'a>(mut paras: Vec<Vec<Run<'a>>>, level: impl Fn(&[Ru
 
 /// Whether the body text paragraph `prev` ends in a full line whose text runs on in `next`, the
 /// body text paragraph just below it. `[left, right]` are the edges of the page's text.
-fn wraps_into(prev: &[Run], next: &[Run], [left, right]: [f64; 2]) -> bool {
-    let (Some(last), Some(first)) = (prev.last(), next.first()) else { return false };
+fn wraps_into(prev: &[Run], next: &[Run], [left, right]: [f64; 2], pitches: &[(f64, f64)]) -> bool {
+    let (Some(end), Some(start)) = (prev.last(), next.first()) else { return false };
+    let rtl = |runs: &[Run]| super::as_docx::reads_rtl(&runs.iter().map(|r| r.text.as_str()).collect::<String>());
+    let rtl = rtl(prev) && rtl(next);
+    // `prev`'s last line and `next`'s first, as their runs in page order (left to right).
+    let last_line: Vec<&Run> = {
+        let mut v: Vec<&Run> = prev.iter().rev().take_while(|r| on_one_line(r.block.rect, end.block.rect)).collect();
+        v.reverse();
+        v
+    };
+    let first_line: Vec<&Run> = next.iter().take_while(|r| on_one_line(r.block.rect, start.block.rect)).collect();
+    // The run read last on the line and the one read first on the next: in right-to-left text, the
+    // line's leftmost and the next line's rightmost.
+    let (Some(last), Some(first)) = (if rtl { (last_line.first(), first_line.last()) } else { (last_line.last(), first_line.first()) }) else {
+        return false;
+    };
     let (a, b) = (last.block, first.block);
     let size = a.size;
     let alike = size.is_finite() && size > 0.0 && (a.size - b.size).abs() <= 0.5 && a.rotation.abs() <= 0.1 && b.rotation.abs() <= 0.1;
     if !alike || a.rect[3] - a.rect[1] > ONE_LINE * size || list_item(&first.text) || ends_sentence(&last.text) {
         return false;
     }
-    // The last line: the runs at the end of `prev` that share the last run's line.
-    let (line_left, line_right) = prev
-        .iter()
-        .rev()
-        .take_while(|r| on_one_line(r.block.rect, a.rect))
-        .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, r), x| (l.min(x.block.rect[0]), r.max(x.block.rect[2])));
+    let span = |line: &[&Run]| line.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, r), x| (l.min(x.block.rect[0]), r.max(x.block.rect[2])));
+    let (line_left, line_right) = span(&last_line);
+    let (next_left, next_right) = span(&first_line);
     // A right-to-left line is full when it reaches the left edge, and the next starts at its right.
     let slack = (FULL_LINE.0 * size).max(FULL_LINE.1 * (right - left));
-    let rtl = super::as_docx::reads_rtl(&last.text) && super::as_docx::reads_rtl(&first.text);
     let (full, same_left) = if rtl {
-        (line_left <= left + slack, (b.rect[2] - line_right).abs() <= SAME_LEFT)
+        (line_left <= left + slack, (next_right - line_right).abs() <= SAME_LEFT)
     } else {
-        (line_right >= right - slack, (b.rect[0] - line_left).abs() <= SAME_LEFT)
+        (line_right >= right - slack, (next_left - line_left).abs() <= SAME_LEFT)
     };
-    // Just below: no paragraph space between the two lines.
+    // Just below: no paragraph space between the two lines, or one row below at the line pitch the
+    // page's paragraphs of this size have.
     let gap = a.rect[1] - b.rect[3];
-    full && same_left && (-LINE_GAP * size..=LINE_GAP * size).contains(&gap)
+    let step = a.rect[1] - b.rect[1];
+    let at_pitch = pitches.iter().any(|(s, p)| (s - size).abs() <= 0.5 && (step - p).abs() <= size * 0.15);
+    full && same_left && ((-LINE_GAP * size..=LINE_GAP * size).contains(&gap) || at_pitch)
 }
 
 /// How a list item's marker is written to a word processor.

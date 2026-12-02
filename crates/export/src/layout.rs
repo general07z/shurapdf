@@ -86,6 +86,9 @@ pub struct Cell {
     pub font: String,
     /// The text sits in the middle of its cell (a header, a number column), clear of both sides.
     pub centred: bool,
+    /// Points between the top of the cell's row and its text: a block that starts a row below
+    /// the others beside it (0 for most cells).
+    pub before: f64,
     pub span: usize,
 }
 
@@ -431,6 +434,8 @@ pub(crate) fn side_by_side(blocks: &[Block], consumed: &mut [bool]) -> Vec<Table
         if group.len() < 2 || group.len() > MAX_COLS || !apart || !rows || !last {
             continue;
         }
+        // The row starts with its highest block; one that starts a row lower keeps that space above it.
+        let row_top = group.iter().map(|&j| blocks[j].rect[3]).fold(f64::NEG_INFINITY, f64::max);
         let cells: Vec<Cell> = group
             .iter()
             .map(|&j| {
@@ -443,6 +448,7 @@ pub(crate) fn side_by_side(blocks: &[Block], consumed: &mut [bool]) -> Vec<Table
                     color: b.color,
                     font: b.font.clone(),
                     centred: false,
+                    before: (row_top - b.rect[3]).max(0.0),
                     span: 1,
                 }
             })
@@ -458,7 +464,32 @@ pub(crate) fn side_by_side(blocks: &[Block], consumed: &mut [bool]) -> Vec<Table
                 *c = true;
             }
         }
-        out.push(Table { rect, cols: group.iter().map(|&j| blocks[j].rect[0]).collect(), rows: vec![cells], ruled: None, rtl });
+        // Each block a cell as wide as the block and the room a word processor keeps inside a cell
+        // (about 5.4 pt a side) with as much again for a face that sets a little wider, with an empty cell for the rest of the gap before the next, so every
+        // block keeps its place across the row and its rows.
+        const CELL_ROOM: f64 = 12.0;
+        let mut cols = Vec::with_capacity(group.len() * 2);
+        let mut row = Vec::with_capacity(group.len() * 2);
+        let rect = [rect[0] - CELL_ROOM, rect[1], rect[2] + CELL_ROOM, rect[3]];
+        for (k, (cell, &j)) in cells.into_iter().zip(&group).enumerate() {
+            cols.push(blocks[j].rect[0] - CELL_ROOM);
+            row.push(cell);
+            if group.get(k + 1).is_some() {
+                cols.push(blocks[j].rect[2] + CELL_ROOM);
+                row.push(Cell {
+                    text: String::new(),
+                    size: blocks[j].size,
+                    bold: false,
+                    italic: false,
+                    color: [0.0; 3],
+                    font: String::new(),
+                    centred: false,
+                    before: 0.0,
+                    span: 1,
+                });
+            }
+        }
+        out.push(Table { rect, cols, rows: vec![row], ruled: None, rtl });
     }
     out
 }
@@ -610,8 +641,17 @@ fn unmirrored(t: Table) -> Table {
             let used: usize = row.iter().map(|c| c.span).sum();
             row.reverse();
             let pad = n.saturating_sub(used);
-            let empty =
-                Cell { text: String::new(), size: 11.0, bold: false, italic: false, color: [0.0; 3], font: String::new(), centred: false, span: 1 };
+            let empty = Cell {
+                text: String::new(),
+                size: 11.0,
+                bold: false,
+                italic: false,
+                color: [0.0; 3],
+                font: String::new(),
+                centred: false,
+                before: 0.0,
+                span: 1,
+            };
             std::iter::repeat_n(empty, pad).chain(row).collect()
         })
         .collect();
@@ -735,6 +775,7 @@ fn tables_by_left_edges(blocks: &[Block], rules: &[[f64; 4]]) -> (Vec<Table>, Ve
                     color: b.color,
                     font: b.font.clone(),
                     centred: false,
+                    before: 0.0,
                     span,
                 };
                 match slots.get_mut(slot) {
@@ -776,6 +817,7 @@ fn tables_by_left_edges(blocks: &[Block], rules: &[[f64; 4]]) -> (Vec<Table>, Ve
                             color: [0.0; 3],
                             font: String::new(),
                             centred: false,
+                            before: 0.0,
                             span: 1,
                         });
                         held.push(Vec::new());
