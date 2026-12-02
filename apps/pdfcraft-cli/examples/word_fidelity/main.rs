@@ -21,12 +21,18 @@
 //! On Windows (not in the self-check), it first checks the connection to Microsoft Word in the
 //! situations users meet ([`checks`]), and exits 1 if one fails.
 //!
+//! The export stage ([`export`]) exports Word's PDF of every document back to Word with the
+//! engine, has Word convert that file again, and scores the two PDFs page by page: what Export to
+//! Word keeps of a Word document, laid out with the machine's own fonts. Real documents again get
+//! numbers only.
+//!
 //! Last, it edits the Arabic text of every PDF it has (Word's PDF of each document, and the PDFs
 //! in `--private DIR`) the ways people do, and checks each result after save and reopen
 //! ([`editing`]). Real documents are again reported as counts only.
 
 mod checks;
 mod editing;
+mod export;
 mod ui;
 
 use std::path::{Path, PathBuf};
@@ -334,7 +340,7 @@ fn main() {
         ui_only(Path::new(&out), Path::new(&list));
     }
     let Some(out) = first.map(PathBuf::from) else {
-        eprintln!("usage: word_fidelity OUT_DIR [--private DIR] [--stage connection|documents|editing|ui|all]");
+        eprintln!("usage: word_fidelity OUT_DIR [--private DIR] [--stage connection|documents|editing|export|ui|all]");
         std::process::exit(2);
     };
     let mut private = None;
@@ -344,15 +350,15 @@ fn main() {
             ("--private", Some(dir)) => private = Some(PathBuf::from(dir)),
             ("--stage", Some(name)) => stage = name,
             _ => {
-                eprintln!("unknown option {flag}: usage: word_fidelity OUT_DIR [--private DIR] [--stage connection|documents|editing|ui|all]");
+                eprintln!("unknown option {flag}: usage: word_fidelity OUT_DIR [--private DIR] [--stage connection|documents|editing|export|ui|all]");
                 std::process::exit(2);
             }
         }
     }
     // A stage runs alone (the workflow runs them as separate jobs, so a machine that drops one
     // still delivers the others); `all` is every stage in one run.
-    if !["all", "connection", "documents", "editing", "ui"].contains(&stage.as_str()) {
-        eprintln!("unknown stage {stage}: connection, documents, editing, ui or all");
+    if !["all", "connection", "documents", "editing", "export", "ui"].contains(&stage.as_str()) {
+        eprintln!("unknown stage {stage}: connection, documents, editing, export, ui or all");
         std::process::exit(2);
     }
     let want = |name: &str| stage == "all" || stage == name;
@@ -364,7 +370,7 @@ fn main() {
     let connection = if cfg!(windows) && !self_check && want("connection") { checks::run(&out) } else { Vec::new() };
     let mut private_pdfs: Vec<PathBuf> = Vec::new();
     // Word's PDF of every document: the documents stage reports it, and editing and the interface start from it.
-    let needs_rows = want("documents") || want("editing") || want("ui");
+    let needs_rows = want("documents") || want("editing") || want("export") || want("ui");
     let mut rows: Vec<Row> = if needs_rows {
         pdfcraft_word_import::testkit::fidelity_corpus().into_iter().map(|(name, bytes)| compare(name, &bytes, Some(&out.join(name)))).collect()
     } else {
@@ -393,6 +399,8 @@ fn main() {
             }
         }
     }
+    // The export round trip: Word's PDF of every document, exported and converted by Word again.
+    let exported = export::all(&rows, &out, want("export"));
     // The editing checks: Word's PDF of every document, then the real PDFs kept on the machine.
     let faces = editing::faces();
     let work = out.join("editing-work");
@@ -436,6 +444,7 @@ fn main() {
     if !connection.is_empty() {
         md.push_str(&checks::table(&connection));
     }
+    md.push_str(&export::table(&exported));
     if !edited.is_empty() {
         md.push_str(&editing::table(&edited, &faces, |name| !name.starts_with("private-")));
     }

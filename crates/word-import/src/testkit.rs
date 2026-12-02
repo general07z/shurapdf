@@ -43,7 +43,8 @@ pub fn rich_arabic_docx() -> Vec<u8> {
 /// the built-in engine (`apps/pdfcraft-cli/examples/word_fidelity.rs`), each named, each built
 /// around something Council documents do: Arabic labels ending in a colon, justified Arabic, a
 /// right-to-left table whose shaded merged column runs across a page break, text in Aptos (the
-/// Microsoft 365 default), and the mixed Arabic letter of [`rich_arabic_docx`].
+/// Microsoft 365 default), the mixed Arabic letter of [`rich_arabic_docx`], and the memo, double-bordered
+/// table, typed lists and mixed Arabic and English that Export to Word is measured on.
 pub fn fidelity_corpus() -> Vec<(&'static str, Vec<u8>)> {
     let run = |text: &str, rtl: bool, size: u32| {
         let rtl = if rtl { "<w:rtl/>" } else { "" };
@@ -95,12 +96,89 @@ pub fn fidelity_corpus() -> Vec<(&'static str, Vec<u8>)> {
         para("", &aptos_run(&"The quick brown fox jumps over the lazy dog. ".repeat(8))),
     ]
     .concat();
+    // Patterns of the Council's own documents that Export to Word had to learn (the export stage
+    // round-trips each one through Word): a memo with a bold lead-in, 1.5-line justified text and a
+    // row of centred signatures; a table drawn with double borders (cell spacing); typed and nested
+    // lists; Arabic mixed with English and numbers, in text and in a table.
+    let bold = |text: &str, size: u32| {
+        format!(
+            r#"<w:r><w:rPr><w:b/><w:bCs/><w:rtl/><w:sz w:val="{size}"/><w:szCs w:val="{size}"/></w:rPr><w:t xml:space="preserve">{text}</w:t></w:r>"#
+        )
+    };
+    let borderless = r#"<w:tblBorders><w:top w:val="nil"/><w:left w:val="nil"/><w:bottom w:val="nil"/><w:right w:val="nil"/><w:insideH w:val="nil"/><w:insideV w:val="nil"/></w:tblBorders>"#;
+    let ruled = r#"<w:tblBorders><w:top w:val="single" w:sz="4"/><w:left w:val="single" w:sz="4"/><w:bottom w:val="single" w:sz="4"/><w:right w:val="single" w:sz="4"/><w:insideH w:val="single" w:sz="4"/><w:insideV w:val="single" w:sz="4"/></w:tblBorders>"#;
+    let grid_cell = |runs: &str, width: u32| {
+        format!(r#"<w:tc><w:tcPr><w:tcW w:w="{width}" w:type="dxa"/></w:tcPr><w:p><w:pPr><w:bidi/><w:jc w:val="center"/></w:pPr>{runs}</w:p></w:tc>"#)
+    };
+    let grid = |props: &str, cols: usize, width: u32, rows: &[Vec<String>]| {
+        let grid_cols = format!(r#"<w:gridCol w:w="{width}"/>"#).repeat(cols);
+        let body: String = rows.iter().map(|r| format!("<w:tr>{}</w:tr>", r.iter().map(|c| grid_cell(c, width)).collect::<String>())).collect();
+        format!(r#"<w:tbl><w:tblPr><w:bidiVisual/>{props}</w:tblPr><w:tblGrid>{grid_cols}</w:tblGrid>{body}</w:tbl><w:p/>"#)
+    };
+    let memo = [
+        para("<w:bidi/><w:jc w:val=\"center\"/>", &bold("مذكرة داخلية", 32)),
+        para("<w:bidi/><w:jc w:val=\"right\"/>", &run("التاريخ: 3 ديسمبر 2026", true, 24)),
+        para("<w:bidi/>", &format!("{}{}", bold("الموضوع: ", 24), run("طلب تحديث أجهزة القاعة", true, 24))),
+        para(
+            r#"<w:bidi/><w:spacing w:line="360" w:lineRule="auto"/><w:jc w:val="both"/>"#,
+            &format!("{}{}", bold("بالإشارة إلى الطلب السابق، ", 24), run(&sentence.repeat(3), true, 24)),
+        ),
+        para(r#"<w:bidi/><w:spacing w:line="360" w:lineRule="auto"/><w:jc w:val="both"/>"#, &run(&sentence.repeat(2), true, 24)),
+        grid(
+            borderless,
+            3,
+            2800,
+            &[
+                vec![bold("أعده", 24), bold("راجعه", 24), bold("اعتمده", 24)],
+                vec![run("موظف القسم", true, 24), run("رئيس القسم", true, 24), run("مدير الإدارة", true, 24)],
+            ],
+        ),
+    ]
+    .concat();
+    let device_rows: Vec<Vec<String>> = std::iter::once(["الجهاز", "الرقم", "الموقع", "الحالة"].iter().map(|h| bold(h, 22)).collect())
+        .chain((1..=4).map(|r| (1..=4).map(|c| run(&format!("قيمة {r}-{c}"), true, 22)).collect()))
+        .collect();
+    let double = [
+        para("<w:bidi/><w:jc w:val=\"center\"/>", &bold("بيانات الأجهزة", 28)),
+        grid(&format!(r#"<w:tblCellSpacing w:w="40" w:type="dxa"/>{ruled}"#), 4, 2200, &device_rows),
+        para("<w:bidi/><w:jc w:val=\"both\"/>", &run(&sentence.repeat(2), true, 24)),
+    ]
+    .concat();
+    let lists = [
+        para("<w:bidi/><w:jc w:val=\"center\"/>", &bold("خطة العمل", 28)),
+        para("<w:bidi/>", &run("1- المرحلة الأولى: الدراسة وجمع المتطلبات من الإدارات", true, 24)),
+        para(r#"<w:bidi/><w:ind w:left="720"/>"#, &run("• تحليل الوضع الحالي", true, 24)),
+        para(r#"<w:bidi/><w:ind w:left="720"/>"#, &run("• تحديد الأولويات", true, 24)),
+        para("<w:bidi/>", &run("2- المرحلة الثانية: التنفيذ والتركيب والاختبار", true, 24)),
+        para("<w:bidi/>", &run("3- المرحلة الثالثة: التسليم", true, 24)),
+        para("<w:bidi/>", &bold("ملاحظات:", 24)),
+        para("<w:bidi/>", &run("• يتم التنسيق مع الإدارات المعنية", true, 24)),
+        para("<w:bidi/>", &run("• تحديث الخطة شهريا", true, 24)),
+    ]
+    .concat();
+    let mixed_rows: Vec<Vec<String>> = [("النظام", "Microsoft Teams"), ("الإصدار", "Version 4.2"), ("المورد", "Vendor Ltd. (2026)")]
+        .iter()
+        .map(|(a, b)| vec![run(a, true, 22), run(b, false, 22)])
+        .collect();
+    let mixed = [
+        para(
+            "<w:bidi/>",
+            &format!("{}{}{}", run("نظام ", true, 24), run("Microsoft Teams", false, 24), run(" مستخدم في جميع الاجتماعات منذ 2026.", true, 24)),
+        ),
+        para("<w:bidi/>", &run("البريد: support@example.org - الهاتف 17000000", true, 24)),
+        grid(ruled, 2, 3600, &mixed_rows),
+    ]
+    .concat();
     vec![
         ("arabic-labels", docx(&labels, None)),
         ("justified-arabic", docx(&justified, None)),
         ("merged-table-page-break", docx(&table, None)),
         ("aptos-text", docx(&aptos, None)),
         ("rich-arabic-letter", rich_arabic_docx()),
+        ("memo-signatures", docx(&memo, None)),
+        ("double-bordered-table", docx(&double, None)),
+        ("typed-lists", docx(&lists, None)),
+        ("mixed-arabic-english", docx(&mixed, None)),
     ]
 }
 

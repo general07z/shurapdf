@@ -130,6 +130,15 @@ PR numbers are `general07z/shurapdf` pull requests.
 - `shura-word-fidelity.yml` scores the built-in engine against Microsoft Word, edits every Arabic
   paragraph (twice, move, widen, bold) and drives the real interface; four stages, one job each
   (#22–#24, #35, #41, #43, #48, #51, #53, #55).
+- A fifth stage, export (owner's request, 2026-12-03, #100): Word's PDF of each document is exported
+  to Word by the engine, Word converts that file again, and the two PDFs are scored page by page,
+  with their page counts and their letters lost or added, in Word with the machine's own fonts
+  (Dubai, Aptos), which this repository's checks can't have. Synthetic documents keep the exported
+  file, the round trip's PDF and a picture per page; real documents in the private folder give
+  numbers only. The synthetic corpus gains the memo with signatures, a double-bordered table,
+  typed lists, and mixed Arabic and English. A self-check without Word
+  (`WORD_FIDELITY_REFERENCE=builtin`) already shows that PDFs made by the built-in engine lose
+  their justified paragraphs on the way back (lines read apart, full stops on lines of their own).
 
 ### Dropped
 - Mirrored right-to-left interface (#5, #10): removed with the upstream merge (#50) at the
@@ -183,6 +192,8 @@ PR numbers are `general07z/shurapdf` pull requests.
   the start of its cell, a little wider than the block, where the page may centre it (#97).
 - Export to Word of the owner's spreadsheet still renders 16 pages for 13 here: Dubai (a Windows font)
   isn't available, and its stand-ins are wider. Word on a Council PC has Dubai; to confirm there (#98).
+- Export to Word of PDFs made by the built-in Word engine: justified Arabic paragraphs come back as
+  short paragraphs, their full stops on lines of their own (the export stage's self-check, #100).
 - Export to Word: text set in two columns comes out as one column (Word section columns not yet
   written); a sheet's second page is up to 23 pt off (#99). The owner's documents set in Microsoft fonts
   (Dubai, Aptos) can't be checked here for page breaks: their stand-ins are wider (#99).
