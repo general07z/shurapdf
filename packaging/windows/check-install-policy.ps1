@@ -204,6 +204,17 @@ try {
       (Get-SessionProperty $session 'CRAFT_SCOPE') -ne 'machine') {
     throw 'Full-UI machine upgrades must initially select the existing machine context.'
   }
+  # A new install starts on Everyone; a copy already installed for this account starts on Only for me,
+  # the only context its update is allowed in.
+  foreach ($case in @(@('', '', 1), @('', 'E:\Existing user app', 0))) {
+    Set-SessionProperty $session 'ALLUSERS' $case[0]
+    Set-SessionProperty $session 'CRAFT_USER_DIR' $case[1]
+    Set-SessionProperty $session 'CRAFT_MACHINE_DIR' ''
+    if ($session.EvaluateCondition($preference[0]) -ne $case[2]) {
+      throw "The first scope choice is wrong for CRAFT_USER_DIR='$($case[1])': Everyone for a new install, Only for me for this account's copy."
+    }
+  }
+  Set-SessionProperty $session 'CRAFT_USER_DIR' ''
   foreach ($choice in @('machine','user','machine','user')) {
     Set-SessionProperty $session 'CRAFT_SCOPE' $choice
     foreach ($event in $events) {
