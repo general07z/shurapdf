@@ -140,6 +140,7 @@ fn word_table_cell_widths_follow_the_columns_they_span() {
         color: [0.0; 3],
         font: String::new(),
         centred: false,
+        before: 0.0,
         span,
     };
     let table = Table {
@@ -1561,6 +1562,7 @@ fn word_runs_name_the_pdf_font_for_arabic_and_latin_alike() {
         color: [0.0; 3],
         font: "Simplified Arabic".into(),
         centred: false,
+        before: 0.0,
         span: 1,
     };
     let table = Table { rect: [0.0, 0.0, 100.0, 20.0], cols: vec![0.0], rows: vec![vec![cell]], ruled: None, rtl: false };
@@ -1869,9 +1871,9 @@ fn word_writes_nested_lists_on_their_levels() {
 
 /// The report: a memo with a letterhead and a footer band drawn across the page came out with a
 /// quarter-inch margin all round, so its justified paragraphs read as centred and its lines as
-/// indented. The side margins are the text's column; the top and bottom are where the text and the
-/// pictures (which flow with it) start and end; a picture wider than the column reaches past the
-/// margins through negative indents, at its own size.
+/// indented. The side margins are the text's column. A letterhead above all the text is a band of
+/// the page, as Word keeps it in a header: fixed where the page draws it, at its own size, taking no
+/// room in the flow, so the top margin is where the text starts.
 #[test]
 fn word_takes_its_margins_from_the_text_and_lets_a_letterhead_reach_past_them() {
     let png = Image {
@@ -1888,10 +1890,14 @@ fn word_takes_its_margins_from_the_text_and_lets_a_letterhead_reach_past_them() 
     };
     let p = Page { width: 612.0, height: 792.0, blocks: vec![body], images: vec![png], ..Page::default() };
     let xml = part(&docx(&[p], "Memo"), "word/document.xml");
-    // Sides: 69.3 and 71.8 pt; top: 12 pt above the letterhead, at least a quarter inch.
-    assert!(xml.contains("<w:pgMar w:top=\"360\" w:right=\"1436\" w:bottom=\"1440\" w:left=\"1386\""), "{xml}");
-    assert!(xml.contains("<w:ind w:left=\"-1186\" w:right=\"-1236\"/>"), "the letterhead reaches past both margins: {xml}");
-    assert!(xml.contains("cx=\"7315200\""), "its own width, up to the page less a quarter inch a side (576 pt): {xml}");
+    // Sides: 69.3 and 71.8 pt; top: the text's, 172 pt down; bottom no wider than the top.
+    assert!(xml.contains("<w:pgMar w:top=\"3440\" w:right=\"1436\" w:bottom=\"3440\" w:left=\"1386\""), "{xml}");
+    // The letterhead: 10 pt from the left and 12 pt from the top of the page, 592 by 80 pt, behind the text.
+    assert!(
+        xml.contains("<wp:positionH relativeFrom=\"page\"><wp:posOffset>127000</wp:posOffset></wp:positionH><wp:positionV relativeFrom=\"page\"><wp:posOffset>152400</wp:posOffset></wp:positionV><wp:extent cx=\"7518400\" cy=\"1016000\"/>"),
+        "{xml}"
+    );
+    assert!(!xml.contains("<wp:inline>"), "not in the flow: {xml}");
     assert!(xml.contains("<w:jc w:val=\"both\"/>"), "the body fills the column: justified: {xml}");
 }
 
@@ -1899,8 +1905,9 @@ fn word_takes_its_margins_from_the_text_and_lets_a_letterhead_reach_past_them() 
 /// 12 pt, each came out of Export to Word with 10.7 pt of space before it, the gap between their
 /// glyphs: every paragraph moved down, and the page ran over. The space before is the step from row
 /// to row less the line height Word gives it, the pitch of the page's paragraphs of several rows in
-/// that size, which a paragraph of one row takes as its own line spacing too. A picture far below
-/// (a footer band) keeps its whole gap, past the two inches it was once capped at.
+/// that size, which a paragraph of one row takes as its own line spacing too. A footer band below
+/// all the text is fixed at the foot of the page, where the page draws it, and the text may run
+/// down to it.
 #[test]
 fn word_stacks_one_line_paragraphs_as_the_page_does() {
     let at = |text: &str, top: f64, rows: usize| Block {
@@ -1930,9 +1937,9 @@ fn word_stacks_one_line_paragraphs_as_the_page_does() {
     for needle in ["السطر التالي", "وسطر آخر"] {
         assert!(ppr(needle).contains("<w:spacing w:before=\"0\" w:after=\"0\" w:line=\"500\" w:lineRule=\"atLeast\"/>"), "{needle}: {}", ppr(needle));
     }
-    // The footer: 362.2 pt below the last row, far more than two inches.
-    let picture = xml.split("<w:p>").find(|p| p.contains("<w:drawing>")).unwrap_or_default();
-    assert!(picture.contains("<w:spacing w:before=\"7244\""), "{picture}");
+    // The footer: its top 710 pt down the page; the bottom margin reaches down to it (82 pt).
+    assert!(xml.contains("<wp:positionV relativeFrom=\"page\"><wp:posOffset>9017000</wp:posOffset></wp:positionV>"), "{xml}");
+    assert!(xml.contains("w:bottom=\"1640\""), "{xml}");
 }
 
 /// The report (the owner's memo, by its boxes): a paragraph whose first row opens with a regular
@@ -1968,4 +1975,65 @@ fn a_lead_in_joins_its_paragraph_and_signature_blocks_stay_side_by_side() {
     let cells: Vec<&str> = table.split("<w:t xml:space=\"preserve\">").skip(1).map(|t| t.split("</w:t>").next().unwrap()).collect();
     assert_eq!(cells, ["أعده موظف القسم", "راجعه رئيس القسم", "اعتمده مدير الإدارة"], "read from the right");
     assert!(!texts.iter().any(|t| t.contains("أعده") || t.contains("اعتمده")), "not paragraphs too: {texts:?}");
+}
+
+/// The owner's memo again, laid out by Word's own line heights (its export rendered by LibreOffice
+/// and by WordCraft with the memo's font): it ran onto a third page. A paragraph set at 1.5 lines
+/// whose rows mix bold and regular runs was three paragraphs, each full row wrapping on its own; a
+/// centred heading over two rows filled the column on one; a signature column that starts a row
+/// below the others started level with them. Rows one line pitch apart join (the page's paragraphs
+/// of that size give the pitch; right-to-left rows are read from their right); a centred paragraph
+/// of several rows keeps its width; a lower cell keeps the space above it.
+#[test]
+fn rows_at_one_and_a_half_lines_join_and_centred_headings_keep_their_width() {
+    let at = |text: &str, x0: f64, x1: f64, top: f64, rows: usize, bold: bool| Block {
+        rect: [x0, 792.0 - top - 12.0 - 25.0 * (rows - 1) as f64, x1, 792.0 - top],
+        bold,
+        line_pitch: if rows > 1 { 25.0 } else { 0.0 },
+        ..line(text, 0.0, 0.0, 0.0)
+    };
+    let blocks = vec![
+        // A centred heading over two rows 16.7 pt apart.
+        Block {
+            rect: [181.0, 792.0 - 214.4, 431.1, 792.0 - 185.7],
+            bold: true,
+            line_pitch: 16.7,
+            ..line("مذكرة بشأن طلب استبدال الشاشات في القاعة الرئيسية للمجلس", 0.0, 0.0, 0.0)
+        },
+        // Paragraph of three rows, 25 pt apart, the bold and regular runs of each row apart.
+        Block { space_around: [false, true], ..at("بخصوص الطلب", 388.9, 540.1, 310.9, 1, false) },
+        at("المقدم من قسم الدعم التقني بشأن شاشات القاعة", 69.3, 388.8, 310.9, 1, true),
+        Block { space_around: [false, true], ..at("وبعد مراجعة الاحتياج", 299.9, 540.0, 335.9, 1, true) },
+        at("تبين أن الشاشات الحالية لا تناسب", 69.3, 299.8, 335.9, 1, false),
+        at("القاعة ومتطلباتها.", 205.6, 540.0, 361.0, 1, false),
+        // Another paragraph of several rows at the same pitch: the page's pitch for 12 pt.
+        at("نص فقرة أخرى من عدة أسطر يملأ عرض العمود كاملا", 69.3, 540.2, 396.0, 3, false),
+    ];
+    let p = Page { width: 612.0, height: 792.0, blocks, ..Page::default() };
+    let xml = part(&docx(&[p], "Memo"), "word/document.xml");
+    let texts: Vec<String> = word_paragraphs(&xml).into_iter().map(|runs| runs.into_iter().map(|(t, _)| t).collect()).collect();
+    assert_eq!(texts.len(), 3, "{texts:?}");
+    assert!(texts[1].starts_with("بخصوص الطلب المقدم من قسم الدعم") && texts[1].ends_with("القاعة ومتطلباتها."), "{texts:?}");
+    let heading = xml.split("<w:p>").find(|p| p.contains("مذكرة بشأن")).unwrap_or_default();
+    assert!(heading.contains("<w:ind w:left=\"") && heading.contains("<w:jc w:val=\"center\"/>"), "{heading}");
+
+    // Signature blocks: the first opens a row higher; the others keep that row above them.
+    let sig = |text: &str, x0: f64, x1: f64, top: f64| Block {
+        rect: [x0, 792.0 - top - 29.5, x1, 792.0 - top],
+        size: 13.0,
+        line_pitch: 15.0,
+        ..line(text, 0.0, 0.0, 0.0)
+    };
+    let blocks = vec![
+        sig("أعده موظف القسم", 416.6, 507.9, 646.2),
+        sig("راجعه رئيس القسم", 282.0, 330.3, 661.2),
+        sig("اعتمده مدير الإدارة", 122.8, 177.4, 661.2),
+    ];
+    let p = Page { width: 612.0, height: 792.0, blocks, ..Page::default() };
+    let xml = part(&docx(&[p], "Memo"), "word/document.xml");
+    let cell = |needle: &str| xml.split("<w:tc>").find(|c| c.contains(needle)).unwrap_or_else(|| panic!("{needle}: {xml}")).to_owned();
+    assert!(cell("أعده").contains("<w:spacing w:before=\"0\" w:after=\"0\"/>"), "{}", cell("أعده"));
+    let lower = "<w:spacing w:before=\"300\" w:after=\"0\"/>";
+    assert!(cell("راجعه").contains(lower) && cell("اعتمده").contains(lower), "{}", cell("راجعه"));
+    assert!(xml.contains("<w:tblLayout w:type=\"fixed\"/>"), "the page's widths, not refitted: {xml}");
 }

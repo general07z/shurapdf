@@ -162,7 +162,14 @@ fn line_in_reading_order<'a>(runs: &'a [Run<'a>]) -> Vec<(String, &'a Block)> {
 /// edges, `gridSpan` for spanning cells, empty cells for holes. A right-to-left table
 /// ([`Table::rtl`]) is written as Word keeps one (`bidiVisual`): its first column on the right, and
 /// its columns, cells and side borders listed from the right. A centred cell is centred.
+#[cfg(test)]
 pub(crate) fn docx_table(t: &Table) -> String {
+    docx_table_in(t, None)
+}
+
+/// [`docx_table`] in a text column (`column`: its left and right edges in points), indented from
+/// the column's start edge (the right for a right-to-left table) to where the page draws the table.
+fn docx_table_in(t: &Table, column: Option<[f64; 2]>) -> String {
     let mut edges = t.cols.clone();
     edges.push(t.rect[2]);
     let mut widths: Vec<i64> = edges.windows(2).map(|w| ((w[1] - w[0]).max(20.0) * 20.0).round().clamp(60.0, 31680.0) as i64).collect();
@@ -176,7 +183,13 @@ pub(crate) fn docx_table(t: &Table) -> String {
     if t.rtl {
         s.push_str("<w:bidiVisual/>");
     }
-    s.push_str("<w:tblW w:w=\"0\" w:type=\"auto\"/><w:tblBorders>");
+    s.push_str("<w:tblW w:w=\"0\" w:type=\"auto\"/>");
+    let inset = column.map(|[left, right]| if t.rtl { right - t.rect[2] } else { t.rect[0] - left }).filter(|d| d.is_finite() && *d > 1.0);
+    if let Some(d) = inset {
+        s.push_str(&format!("<w:tblInd w:w=\"{}\" w:type=\"dxa\"/>", (d * 20.0).round().min(31680.0) as i64));
+    }
+    s.push_str("<w:tblBorders>");
+    let layout = "<w:tblLayout w:type=\"fixed\"/>";
     let inside = t.ruled.is_some();
     for (edge, drawn) in [("top", top), ("left", left), ("bottom", bottom), ("right", right), ("insideH", inside), ("insideV", inside)] {
         if drawn {
@@ -185,7 +198,8 @@ pub(crate) fn docx_table(t: &Table) -> String {
             s.push_str(&format!("<w:{edge} w:val=\"nil\"/>"));
         }
     }
-    s.push_str("</w:tblBorders></w:tblPr><w:tblGrid>");
+    // Fixed widths: the columns are the page's, not refitted to their text.
+    s.push_str(&format!("</w:tblBorders>{layout}</w:tblPr><w:tblGrid>"));
     for w in &widths {
         s.push_str(&format!("<w:gridCol w:w=\"{w}\"/>"));
     }
@@ -197,11 +211,17 @@ pub(crate) fn docx_table(t: &Table) -> String {
         for c in cells {
             let span = if c.span > 1 { format!("<w:gridSpan w:val=\"{}\"/>", c.span) } else { String::new() };
             let w: i64 = widths.iter().skip(column).take(c.span).sum();
-            let ppr = format!("{}{}", bidi_ppr(reads_rtl(&c.text)), if c.centred { "<w:jc w:val=\"center\"/>" } else { "" });
+            // A cell that starts a row below the others keeps that space above its text.
+            // No space after (the default paragraph style's 6 pt would make every row taller than
+            // the page's).
+            let before = if c.before.is_finite() && c.before > 0.5 { (c.before * 20.0).round().min(31680.0) as i64 } else { 0 };
+            let before = format!("<w:spacing w:before=\"{before}\" w:after=\"0\"/>");
+            let ppr = format!("{}{before}{}", bidi_ppr(reads_rtl(&c.text)), if c.centred { "<w:jc w:val=\"center\"/>" } else { "" });
             s.push_str(&format!(
                 "<w:tc><w:tcPr><w:tcW w:w=\"{w}\" w:type=\"dxa\"/>{span}</w:tcPr><w:p>{}{}</w:p></w:tc>",
                 if ppr.is_empty() { String::new() } else { format!("<w:pPr>{ppr}</w:pPr>") },
-                run_xml(&c.text, &c.font, c.size, c.bold, c.italic, c.color)
+                // An empty cell (a gap between side-by-side blocks) is an empty paragraph, without a run.
+                if c.text.is_empty() { String::new() } else { run_xml(&c.text, &c.font, c.size, c.bold, c.italic, c.color) }
             ));
             column = column.saturating_add(c.span);
         }
@@ -327,8 +347,20 @@ fn positioned_page<'a>(page: &'a Page, media: &mut Vec<(String, &'a Image)>, sha
         ));
     }
     for im in &page.images {
+        s.push_str(&anchored_picture(page, im, media, shape_id));
+    }
+    s.push_str("</w:p>");
+    s
+}
+
+/// A picture fixed where `page` draws it (a DrawingML anchor, relative to the page, behind the text
+/// and taking no room in the flow), as a run to put in any paragraph on that page; empty when the
+/// document has no more room for pictures.
+fn anchored_picture<'a>(page: &Page, im: &'a Image, media: &mut Vec<(String, &'a Image)>, shape_id: &mut usize) -> String {
+    let mut s = String::new();
+    {
         if !room_for(media, im) {
-            continue;
+            return s;
         }
         *shape_id = shape_id.saturating_add(1);
         let n = media.len().saturating_add(1);
@@ -353,8 +385,27 @@ fn positioned_page<'a>(page: &'a Page, media: &mut Vec<(String, &'a Image)>, sha
         s.push_str("</wp:anchor></w:drawing></w:r>");
         media.push((name, im));
     }
-    s.push_str("</w:p>");
     s
+}
+
+/// Which of a flowing page's pictures are bands of the page rather than of its text: wholly above
+/// its first row of text (a letterhead) or below its last (a footer band), or any picture of a page
+/// without text. Word keeps such a picture in a header or footer; here it is fixed where the page
+/// draws it, so it takes no room in the flow and cannot push the text, or itself, onto another page.
+fn page_bands(page: &Page) -> Vec<bool> {
+    let text = page
+        .blocks
+        .iter()
+        .map(|b| b.rect)
+        .filter(|r| r.iter().all(|v| v.is_finite()))
+        .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]);
+    page.images
+        .iter()
+        .map(|im| match text {
+            Some(t) => im.rect[1] >= t[3] - 1.0 || im.rect[3] <= t[1] + 1.0,
+            None => true,
+        })
+        .collect()
 }
 
 fn word_page_size(page: &Page) -> (i64, i64) {
@@ -383,7 +434,10 @@ fn content_box(page: &Page) -> Option<[f64; 4]> {
             .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])
     };
     let text = union(&mut page.blocks.iter().map(|b| b.rect));
-    let all = union(&mut page.blocks.iter().map(|b| b.rect).chain(page.images.iter().map(|i| i.rect)));
+    // The page's bands are fixed to the page ([`page_bands`]): only the pictures in the flow count.
+    let bands = page_bands(page);
+    let flowing = page.images.iter().zip(&bands).filter(|(_, band)| !**band).map(|(i, _)| i.rect);
+    let all = union(&mut page.blocks.iter().map(|b| b.rect).chain(flowing));
     // Across: the text's column. Down: everything, as the pictures flow with the text.
     match (text, all) {
         (Some(t), Some(a)) => Some([t[0], a[1], t[2], a[3]]),
@@ -405,7 +459,18 @@ fn margins(page: &Page) -> [i64; 4] {
         let (least, most) = (360.min(page / 8), (page / 3).max(1));
         ((pt * 20.0).round().max(0.0) as i64).clamp(least.min(most), most)
     };
-    let [top, right, bottom, left] = [twips(page.height - c[3], ph), twips(page.width - c[2], pw), twips(c[1], ph), twips(c[0], pw)];
+    // Below the text, the page is the text's down to its footer band, if one is fixed under it
+    // ([`page_bands`]): the room Word's footer area leaves, so a few points more text in Word's own
+    // line heights than on the PDF page still fit.
+    let foot = page
+        .images
+        .iter()
+        .zip(page_bands(page))
+        .filter(|(im, band)| *band && im.rect[3] <= c[1] + 1.0 && im.rect[3].is_finite())
+        .map(|(im, _)| im.rect[3])
+        .fold(f64::NEG_INFINITY, f64::max);
+    let bottom_edge = if foot.is_finite() { foot } else { c[1] };
+    let [top, right, bottom, left] = [twips(page.height - c[3], ph), twips(page.width - c[2], pw), twips(bottom_edge, ph), twips(c[0], pw)];
     // Where short content ends says nothing of the page's margin: a memo that ends halfway down,
     // or whose lines all stop short of one side, keeps a margin no wider than the opposite one (or
     // an inch), so text added in Word still has the page.
@@ -446,6 +511,11 @@ fn placement(rect: [f64; 4], column: [f64; 2], size: f64, rtl: bool, before: f64
             s.push_str("<w:jc w:val=\"both\"/>");
         }
     } else if start > tol && end > tol && (start - end).abs() <= tol {
+        // A centred paragraph of several rows keeps its width, so Word breaks its rows where the
+        // page does rather than filling the column (a heading over two lines would take one).
+        if rows {
+            s.push_str(&format!("<w:ind w:left=\"{}\" w:right=\"{}\"/>", twips(start.min(end)), twips(start.min(end))));
+        }
         s.push_str("<w:jc w:val=\"center\"/>");
     } else if end <= tol {
         s.push_str("<w:jc w:val=\"right\"/>");
@@ -735,6 +805,16 @@ pub fn docx_with_language(pages: &[Page], title: &str, language: Option<&str>) -
             body.push_str(&positioned_page(page, &mut media, &mut shape_id));
             after_table = false;
         } else {
+            // The page's bands, fixed where it draws them, in a 1 pt paragraph that opens the page.
+            let bands = page_bands(page);
+            let band_of = |im: &Image| page.images.iter().zip(&bands).any(|(i, band)| *band && std::ptr::eq(i, im));
+            if bands.iter().any(|b| *b) {
+                body.push_str("<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\" w:line=\"20\" w:lineRule=\"exact\"/></w:pPr>");
+                for im in page.images.iter().zip(&bands).filter(|(_, band)| **band).map(|(i, _)| i) {
+                    body.push_str(&anchored_picture(page, im, &mut media, &mut shape_id));
+                }
+                body.push_str("</w:p>");
+            }
             for it in items(std::slice::from_ref(page)) {
                 match &it {
                     Item::Para(runs, lvl) => {
@@ -787,10 +867,10 @@ pub fn docx_with_language(pages: &[Page], title: &str, language: Option<&str>) -
                         // A table follows its own gap; its rows place themselves. It ends a list.
                         gap_before(t.rect[3], t.rect[1], None);
                         lists.open = None;
-                        body.push_str(&docx_table(t));
+                        body.push_str(&docx_table_in(t, Some(column)));
                     }
                     Item::Img(im) => {
-                        if room_for(&media, im) {
+                        if !band_of(im) && room_for(&media, im) {
                             let n = media.len() + 1;
                             let name = format!("image{n}.{}", im.ext);
                             // Size on the page, at most the page's width less a quarter inch a side.
