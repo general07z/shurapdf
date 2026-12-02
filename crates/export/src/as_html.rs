@@ -187,6 +187,7 @@ mod tests {
             rotation: 0.0,
             space_around: [false; 2],
             font: String::new(),
+            line_pitch: 0.0,
         }
     }
 

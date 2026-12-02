@@ -17,10 +17,10 @@ use super::layout::{Block, Run};
 
 /// Bullets that mark a list item wherever they stand, including the Symbol and Wingdings bullets
 /// Word writes into its PDFs (U+F0B7, U+F0A7).
-const BULLETS: [char; 11] = ['•', '◦', '▪', '‣', '⁃', '●', '○', '■', '□', '\u{F0B7}', '\u{F0A7}'];
+pub(crate) const BULLETS: [char; 11] = ['•', '◦', '▪', '‣', '⁃', '●', '○', '■', '□', '\u{F0B7}', '\u{F0A7}'];
 
 /// Dashes and a middle dot: list markers at the start of a line, punctuation inside one.
-const DASHES: [char; 4] = ['-', '\u{2013}', '\u{2014}', '·'];
+pub(crate) const DASHES: [char; 4] = ['-', '\u{2013}', '\u{2014}', '·'];
 
 /// A run taller than this many times its font size is more than one line: a block of several
 /// rows ends where its widest row does, not where its last one does.
@@ -54,7 +54,7 @@ fn step(budget: &mut usize) -> bool {
 
 /// Whether two boxes ([x0, y0, x1, y1]) share a line: they overlap vertically by more than half
 /// the shorter one, as `layout::continued_from` has it.
-fn on_one_line(a: [f64; 4], b: [f64; 4]) -> bool {
+pub(crate) fn on_one_line(a: [f64; 4], b: [f64; 4]) -> bool {
     a[3].min(b[3]) - a[1].max(b[1]) > 0.5 * (a[3] - a[1]).min(b[3] - b[1])
 }
 
@@ -64,6 +64,86 @@ fn is_bullet(b: &Block) -> bool {
     let mut chars = b.text.trim().chars();
     let (Some(c), None) = (chars.next(), chars.next()) else { return false };
     (BULLETS.contains(&c) || DASHES.contains(&c)) && b.rect[2] - b.rect[0] <= 1.5 * b.size
+}
+
+/// A number drawn on its own as a list item's marker (`1.`, `2)`, `3-`, `١.`), in the order it is
+/// read: a right-to-left line draws its mark first (`.1`), which is read back here. At most three
+/// digits, no wider than three times its size; `None` for anything else.
+pub(crate) fn number_marker(b: &Block) -> Option<String> {
+    let t = b.text.trim();
+    if b.rect[2] - b.rect[0] > 3.0 * b.size || t.is_empty() {
+        return None;
+    }
+    let digit = |c: char| c.is_ascii_digit() || matches!(c, '\u{660}'..='\u{669}' | '\u{6F0}'..='\u{6F9}');
+    let marks = ['.', ')', '-', '\u{6D4}'];
+    let digits: String = t.chars().filter(|c| digit(*c)).collect();
+    let count = digits.chars().count();
+    if !(1..=3).contains(&count) || t.chars().count() != count + 1 {
+        return None;
+    }
+    let (first, last) = (t.chars().next()?, t.chars().next_back()?);
+    if digit(first) && marks.contains(&last) {
+        Some(t.to_owned())
+    } else if marks.contains(&first) && digit(last) {
+        // Drawn mark first: the order a right-to-left line shows it in.
+        Some(format!("{digits}{first}"))
+    } else {
+        None
+    }
+}
+
+/// Whether a block is a list item's marker drawn on its own: a bullet or a number.
+fn is_marker(b: &Block) -> bool {
+    is_bullet(b) || number_marker(b).is_some()
+}
+
+/// Whether no other block on `blocks[i]`'s line ends right of it: it ends its line, as a right-to-left
+/// list item's marker does. Each block looked at takes a step from `budget`.
+fn closes_line(i: usize, blocks: &[Block], budget: &mut usize) -> bool {
+    let Some(a) = blocks.get(i) else { return false };
+    for (j, b) in blocks.iter().enumerate() {
+        if !step(budget) {
+            return false;
+        }
+        if j != i && b.rect[2] > a.rect[2] && on_one_line(a.rect, b.rect) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The list items of a page set right to left, as (text, marker): the marker (a bullet or a
+/// number) ends its line, on the right, and the text is the block that ends nearest before it,
+/// within [`BULLET_GAP`] times its size, and reads right to left. The marker continues its text
+/// on the page, so a right-to-left paragraph reads it first.
+pub(crate) fn rtl_marker_items(blocks: &[Block]) -> Vec<(usize, usize)> {
+    let mut by_end: Vec<(f64, usize)> = blocks.iter().enumerate().map(|(i, b)| (b.rect[2], i)).collect();
+    by_end.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut budget = BULLET_BUDGET;
+    let mut out = Vec::new();
+    for (mi, m) in blocks.iter().enumerate().filter(|(_, b)| is_marker(b)) {
+        let k = by_end.partition_point(|(x, _)| *x < m.rect[0] - BULLET_GAP * m.size);
+        let text = by_end
+            .get(k..)
+            .unwrap_or_default()
+            .iter()
+            .take_while(|(x, _)| *x <= m.rect[0] + 1.0)
+            .take_while(|_| step(&mut budget))
+            .filter(|(_, ti)| *ti != mi)
+            .filter_map(|(_, ti)| blocks.get(*ti).map(|t| (*ti, t)))
+            .filter(|(_, t)| {
+                on_one_line(m.rect, t.rect) && (m.rotation - t.rotation).abs() <= 0.1 && !is_marker(t) && super::as_docx::reads_rtl(&t.text)
+            })
+            // Ends come in ascending order: the last that fits ends nearest the marker.
+            .last()
+            .map(|(ti, _)| ti);
+        if let Some(text) = text
+            && closes_line(mi, blocks, &mut budget)
+        {
+            out.push((text, mi));
+        }
+    }
+    out
 }
 
 /// Whether no other block on `blocks[i]`'s line starts left of it. Each block looked at takes a
@@ -91,7 +171,7 @@ pub(crate) fn bullet_items(blocks: &[Block]) -> Vec<(usize, usize)> {
     by_start.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut budget = BULLET_BUDGET;
     let mut out = Vec::new();
-    for (ai, a) in blocks.iter().enumerate().filter(|(_, b)| is_bullet(b)) {
+    for (ai, a) in blocks.iter().enumerate().filter(|(_, b)| is_marker(b)) {
         // The text may start a point inside the bullet's box, as a run that continues another can.
         let k = by_start.partition_point(|(x, _)| *x < a.rect[2] - 1.0);
         let text = by_start
@@ -102,7 +182,7 @@ pub(crate) fn bullet_items(blocks: &[Block]) -> Vec<(usize, usize)> {
             .take_while(|_| step(&mut budget))
             .filter(|(_, bi)| *bi != ai)
             .filter_map(|(_, bi)| blocks.get(*bi).map(|b| (*bi, b)))
-            .find(|(_, b)| on_one_line(a.rect, b.rect) && (a.rotation - b.rotation).abs() <= 0.1 && !is_bullet(b))
+            .find(|(_, b)| on_one_line(a.rect, b.rect) && (a.rotation - b.rotation).abs() <= 0.1 && !is_marker(b))
             .map(|(bi, _)| bi);
         let Some(text) = text else { continue };
         let dash = a.text.trim().chars().next().is_some_and(|c| DASHES.contains(&c));
@@ -117,6 +197,10 @@ pub(crate) fn bullet_items(blocks: &[Block]) -> Vec<(usize, usize)> {
 /// by `.` or `)`; or one letter followed by `)` ("a)", "а)"); then a space or nothing. "1.5 kg",
 /// "i.e." and "2026. Year" are text.
 pub(crate) fn list_item(text: &str) -> bool {
+    // A number before `-` (`1- البند`) and Arabic-Indic numbers too ([`list_marker`]).
+    if list_marker(text).is_some() {
+        return true;
+    }
     let t = text.trim_start();
     let Some(first) = t.chars().next() else { return false };
     if BULLETS.contains(&first) || DASHES.contains(&first) || first == '*' {
@@ -223,9 +307,78 @@ fn wraps_into(prev: &[Run], next: &[Run], [left, right]: [f64; 2]) -> bool {
         .rev()
         .take_while(|r| on_one_line(r.block.rect, a.rect))
         .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, r), x| (l.min(x.block.rect[0]), r.max(x.block.rect[2])));
-    let full = line_right >= right - (FULL_LINE.0 * size).max(FULL_LINE.1 * (right - left));
-    let same_left = (b.rect[0] - line_left).abs() <= SAME_LEFT;
+    // A right-to-left line is full when it reaches the left edge, and the next starts at its right.
+    let slack = (FULL_LINE.0 * size).max(FULL_LINE.1 * (right - left));
+    let rtl = super::as_docx::reads_rtl(&last.text) && super::as_docx::reads_rtl(&first.text);
+    let (full, same_left) = if rtl {
+        (line_left <= left + slack, (b.rect[2] - line_right).abs() <= SAME_LEFT)
+    } else {
+        (line_right >= right - slack, (b.rect[0] - line_left).abs() <= SAME_LEFT)
+    };
     // Just below: no paragraph space between the two lines.
     let gap = a.rect[1] - b.rect[3];
     full && same_left && (-LINE_GAP * size..=LINE_GAP * size).contains(&gap)
+}
+
+/// How a list item's marker is written to a word processor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ListKind {
+    /// A bulleted list drawing this bullet (Word's Symbol bullets read as the characters they show).
+    Bullet(char),
+    /// A numbered list with ASCII digits and this mark after the number (`.`, `)` or `-`).
+    Number(char),
+}
+
+/// The marker a list item's text opens with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Marker {
+    /// `None` for a marker kept as typed: Arabic-Indic numbers (١.) and a letter with `)`, which a
+    /// word processor's numbering would not draw as the PDF does.
+    pub(crate) kind: Option<ListKind>,
+    /// The item's number (1 for a bullet).
+    pub(crate) number: u32,
+    /// Bytes of `text` the marker takes, its mark included (spaces before it too).
+    pub(crate) marker_end: usize,
+    /// Where the item's own text starts: after the marker and the spaces that follow it.
+    pub(crate) text_start: usize,
+}
+
+/// The list marker `text` opens with, as [`list_item`] finds them, with Arabic-Indic numbers and
+/// `-` after a number (`1- البند`) too. The marker is followed by space or ends the text.
+pub(crate) fn list_marker(text: &str) -> Option<Marker> {
+    let lead = text.len() - text.trim_start().len();
+    let t = text.get(lead..)?;
+    // After the marker's `at` bytes of `t`: the end of the spaces that must follow it, if any do.
+    let spaced = |at: usize| -> Option<usize> {
+        let rest = t.get(at..)?;
+        let gap = rest.len() - rest.trim_start().len();
+        (rest.is_empty() || gap > 0).then_some(at + gap)
+    };
+    let found =
+        |kind: Option<ListKind>, number: u32, at: usize| spaced(at).map(|end| Marker { kind, number, marker_end: lead + at, text_start: lead + end });
+    let first = t.chars().next()?;
+    if BULLETS.contains(&first) || DASHES.contains(&first) || first == '*' {
+        let shown = match first {
+            '\u{F0B7}' | '*' => '•',
+            '\u{F0A7}' => '▪',
+            c => c,
+        };
+        return found(Some(ListKind::Bullet(shown)), 1, first.len_utf8());
+    }
+    let digits = t.chars().take_while(char::is_ascii_digit).count();
+    if (1..=3).contains(&digits) {
+        let mark = t.get(digits..)?.chars().next()?;
+        let number = t.get(..digits)?.parse().ok()?;
+        return matches!(mark, '.' | ')' | '-').then(|| found(Some(ListKind::Number(mark)), number, digits + 1)).flatten();
+    }
+    let indic: usize = t.chars().take_while(|c| matches!(c, '\u{660}'..='\u{669}' | '\u{6F0}'..='\u{6F9}')).map(char::len_utf8).sum();
+    let at = if (1..=6).contains(&indic) {
+        indic
+    } else if first.is_alphabetic() && t.get(first.len_utf8()..)?.starts_with(')') {
+        first.len_utf8()
+    } else {
+        return None;
+    };
+    let mark = t.get(at..)?.chars().next()?;
+    matches!(mark, '.' | ')' | '-' | '\u{6D4}').then(|| found(None, 0, at + mark.len_utf8())).flatten()
 }

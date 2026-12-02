@@ -15615,3 +15615,55 @@ fn exporting_word_names_the_pdf_font_family() {
     // The runs name it (`crates/export` tests read the XML); the document is that page's.
     assert!(doc.export_office(compare::OfficeFormat::Docx) == pdfcraft_export::docx(&pages, "font"));
 }
+
+/// Export measures a paragraph's line spacing from its rows on the page: three lines set 18 pt
+/// apart in one text object are one paragraph with an 18 pt line pitch.
+#[test]
+fn exporting_measures_a_paragraphs_line_spacing() {
+    let body = "BT /F1 12 Tf 18 TL 72 250 Td (The tenant keeps the stairs clean and free) Tj T* (of anything that could block the way out, and) Tj T* (reports any damage within a week.) Tj ET";
+    let pdf = one_line_page("/Font << /F1 4 0 R >>", body);
+    let mut session = Session::new();
+    let id = session.open("lease.pdf", None, Arc::new(pdf), None).unwrap();
+    let pages = session.get(id).unwrap().export_pages();
+    let pitches: Vec<f64> = pages[0].blocks.iter().map(|b| b.line_pitch).collect();
+    assert!(pitches.iter().any(|p| (p - 18.0).abs() < 0.5), "{pitches:?}");
+}
+
+/// The reading grouped a typed list and the line after it, aligned and evenly spaced, into one
+/// paragraph (rows from a converted synthetic memo). Export splits it before each item, and before
+/// the line after an item that starts back at the item's marker; a wrapped item's second row,
+/// indented to its text, stays with it.
+#[test]
+fn exporting_splits_a_paragraph_at_its_list_items() {
+    let row = |x0: f64, x1: f64, top: f64| [x0, 792.0 - top - 14.0, x1, 792.0 - top];
+    let rows = [row(385.9, 522.0, 252.7), row(392.0, 522.0, 281.4), row(400.0, 504.0, 300.0), row(463.9, 522.0, 330.0)];
+    let editor_text = "1- مراجعة العقد الحالي\n2- طلب عروض أسعار من الشركات\nالمعتمدة لدى المجلس\nملاحظات:";
+    let block = pdfcraft_export::Block {
+        text: editor_text.replace('\n', " "),
+        rect: [385.9, 792.0 - 344.0, 522.0, 792.0 - 252.7],
+        size: 14.0,
+        bold: false,
+        italic: false,
+        color: [0.0; 3],
+        rotation: 0.0,
+        space_around: [false; 2],
+        font: String::new(),
+        line_pitch: 0.0,
+    };
+    let parts = compare::list_items_apart(block.clone(), editor_text, &rows);
+    let texts: Vec<&str> = parts.iter().map(|b| b.text.as_str()).collect();
+    assert_eq!(texts, ["1- مراجعة العقد الحالي", "2- طلب عروض أسعار من الشركات المعتمدة لدى المجلس", "ملاحظات:"]);
+    assert!((parts[2].rect[0] - 463.9).abs() < 0.01, "each part covers its own rows: {:?}", parts[2].rect);
+    // No item after the first row, and no sentence ending short: the paragraph stays whole.
+    assert_eq!(compare::list_items_apart(block.clone(), "first row\nsecond row\nthird row\nfourth", &rows), std::slice::from_ref(&block));
+    // A paragraph's short last line, ending a sentence, then the next paragraph at the same edge.
+    let prose = [row(85.5, 522.0, 74.4), row(320.3, 522.0, 98.8), row(371.9, 522.0, 123.2), row(371.9, 522.0, 147.6)];
+    let text = "نفيدكم بأنه بعد تركيب الشاشات واستخدام القاعة فعليا\nاستدعى إعادة تقييم الاحتياج الفني.\nوتشمل المتطلبات ما يلي\nوما بعدها";
+    let parts: Vec<String> = compare::list_items_apart(block.clone(), text, &prose).into_iter().map(|b| b.text).collect();
+    assert_eq!(parts, ["نفيدكم بأنه بعد تركيب الشاشات واستخدام القاعة فعليا استدعى إعادة تقييم الاحتياج الفني.", "وتشمل المتطلبات ما يلي وما بعدها"]);
+    // A centred title's rows end sentences short of both edges, but don't start at one edge.
+    let centred = [row(200.0, 412.0, 74.4), row(250.0, 362.0, 98.8)];
+    assert_eq!(compare::list_items_apart(block.clone(), "مذكرة.\nداخلية.", &centred).len(), 1);
+    // Rows that don't match the text row for row: whole.
+    assert_eq!(compare::list_items_apart(block.clone(), editor_text, &rows[..2]), [block]);
+}

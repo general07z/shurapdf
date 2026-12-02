@@ -214,6 +214,75 @@ pub(crate) fn display_unit(info: &pdfcraft_render::PageInfo) -> f64 {
     if crop_width > 0.0 && crop_width.is_finite() && display_width.is_finite() { display_width / crop_width } else { 1.0 }
 }
 
+/// `block` split where the reading grouped paragraphs that are aligned and evenly spaced into one:
+/// before each row that opens a list item (`1- …`, `• …`), before a row after an item's that starts
+/// back at the item's marker, and after a row that ends a sentence well short of the far edge when
+/// the next row starts at the same edge (a paragraph's last line). `editor_text` holds the block's
+/// rows, one per line, and `rows` their boxes (displayed points); when they don't match row for
+/// row, the block stays whole.
+pub(crate) fn list_items_apart(block: pdfcraft_export::Block, editor_text: &str, rows: &[[f64; 4]]) -> Vec<pdfcraft_export::Block> {
+    let texts: Vec<&str> = editor_text.split('\n').collect();
+    if texts.len() != rows.len() || texts.len() < 2 {
+        return vec![block];
+    }
+    let mut out: Vec<pdfcraft_export::Block> = Vec::new();
+    let mut part: Vec<usize> = Vec::new();
+    let mut flush = |part: &mut Vec<usize>| {
+        let Some(rect) =
+            part.iter().filter_map(|&i| rows.get(i)).copied().reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])
+        else {
+            return;
+        };
+        let text = part.iter().filter_map(|&i| texts.get(i)).map(|t| t.trim()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ");
+        let own: Vec<[f64; 4]> = part.iter().filter_map(|&i| rows.get(i)).copied().collect();
+        if !text.is_empty() {
+            out.push(pdfcraft_export::Block { text, rect, line_pitch: pdfcraft_export::line_pitch(&own, block.size), ..block.clone() });
+        }
+        part.clear();
+    };
+    // The start edge of a row (its right in right-to-left text): a row after an item's that starts
+    // where the item's marker does, not indented to the item's text, is a paragraph of its own.
+    let start = |i: usize| {
+        let r = rows.get(i).copied().unwrap_or_default();
+        if texts.get(i).is_some_and(|t| pdfcraft_export::reads_right_to_left(t)) { -r[2] } else { r[0] }
+    };
+    // The end edge, as `start` measures it (the left in right-to-left text).
+    let end = |i: usize| {
+        let r = rows.get(i).copied().unwrap_or_default();
+        if texts.get(i).is_some_and(|t| pdfcraft_export::reads_right_to_left(t)) { -r[0] } else { r[2] }
+    };
+    let (first_start, far_end) =
+        ((0..rows.len()).map(start).fold(f64::INFINITY, f64::min), (0..rows.len()).map(end).fold(f64::NEG_INFINITY, f64::max));
+    let ends_sentence = |t: &str| t.trim_end().ends_with(['.', ':', '!', '?', '\u{61F}', '\u{61B}', '\u{6D4}']);
+    // Row `i` is a paragraph's last: it ends a sentence short of the far edge, and it and the
+    // next start at the paragraph's start edge.
+    let last_row = |i: usize| {
+        texts.get(i).is_some_and(|t| ends_sentence(t))
+            && end(i) < far_end - block.size * 2.0
+            && start(i) <= first_start + block.size * 0.5
+            && start(i + 1) <= first_start + block.size * 0.5
+    };
+    let mut item_start: Option<f64> = None;
+    for (i, text) in texts.iter().enumerate() {
+        let opens = pdfcraft_export::opens_list_item(text);
+        let leaves_item = item_start.is_some_and(|at| start(i) <= at + block.size * 0.5);
+        if i > 0 && (opens || leaves_item || last_row(i - 1)) {
+            flush(&mut part);
+        }
+        item_start = if opens {
+            Some(start(i))
+        } else if leaves_item {
+            None
+        } else {
+            item_start
+        };
+        part.push(i);
+    }
+    flush(&mut part);
+    // Nothing split off: the block as the reading gave it.
+    if out.len() <= 1 { vec![block] } else { out }
+}
+
 /// Bold and italic as a font's name says them (`Arial-BoldItalicMT`).
 pub(crate) fn weight_and_slant(base_font: &str) -> (bool, bool) {
     let f = base_font.to_ascii_lowercase();
@@ -264,26 +333,31 @@ impl crate::Document {
                 let unit = display_unit(info);
                 let reading = pdfcraft_edit::reading_blocks_checked(cos, i).unwrap_or_default();
                 let forms_unread = reading.truncated;
+                let row_rects = reading.row_rects;
                 let blocks = reading
                     .blocks
                     .into_iter()
-                    .filter(|b| !b.text.trim().is_empty())
-                    .map(|b| {
+                    .enumerate()
+                    .filter(|(_, b)| !b.text.trim().is_empty())
+                    .flat_map(|(k, b)| {
+                        let rows: Vec<[f64; 4]> = row_rects.get(k).map(|rows| rows.iter().map(|r| visible_rect(*r)).collect()).unwrap_or_default();
                         let (bold, italic) = weight_and_slant(&b.base_font);
                         // `text` is trimmed; the editor text keeps the source's own spaces.
                         let space_around = [b.editor_text.starts_with(char::is_whitespace), b.editor_text.ends_with(char::is_whitespace)];
-                        pdfcraft_export::Block {
+                        let block = pdfcraft_export::Block {
                             space_around,
                             // The family Word and the other formats name (`Simplified Arabic`).
                             font: pdfcraft_export::font_family(&b.base_font).into_iter().next().unwrap_or_default(),
-                            text: b.text,
+                            line_pitch: pdfcraft_export::line_pitch(&rows, b.size * unit),
+                            text: b.text.clone(),
                             rect: visible_rect(b.rect),
                             size: b.size * unit,
                             bold,
                             italic,
                             color: b.color,
                             rotation: b.rotation - f64::from(info.rotation),
-                        }
+                        };
+                        list_items_apart(block, &b.editor_text, &rows)
                     })
                     .collect();
                 let placed = if images { pdfcraft_edit::reading_images(cos, i).unwrap_or_default() } else { Vec::new() };

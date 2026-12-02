@@ -1,5 +1,6 @@
 use super::as_html::language_tag;
-use super::layout::{Block, Cell, Image, Item, Page, Run, Table, body_size, items, reading_order};
+use super::flow::{ListKind, list_marker, number_marker};
+use super::layout::{Block, Cell, Image, Item, Page, Run, Table, body_size, items, line_pitch, reading_order};
 use craft_opc::{PackageOut, RT_BASE, RelOut, RelsOut};
 use craft_xml::{Writer, esc, esc_attr};
 
@@ -91,6 +92,38 @@ fn runs_in_reading_order<'a>(runs: &'a [Run<'a>], rtl: bool) -> Vec<(String, &'a
     if !rtl {
         return runs.iter().map(|r| (r.text.clone(), r.block)).collect();
     }
+    // A paragraph joined from several lines is read line by line, top to bottom: only each line's
+    // runs are put in right-to-left order. The space that ended a line stays at its end.
+    let mut lines: Vec<&'a [Run<'a>]> = Vec::new();
+    let mut start = 0;
+    for i in 1..=runs.len() {
+        let breaks = i == runs.len() || runs.get(i - 1).zip(runs.get(i)).is_some_and(|(a, b)| !super::flow::on_one_line(a.block.rect, b.block.rect));
+        if breaks {
+            lines.extend(runs.get(start..i));
+            start = i;
+        }
+    }
+    if lines.len() > 1 {
+        let mut out = Vec::with_capacity(runs.len());
+        for (k, line) in lines.iter().enumerate() {
+            let mut read = line_in_reading_order(line);
+            // The word space between two lines follows the end of the earlier one.
+            if k + 1 < lines.len()
+                && let Some((text, _)) = read.last_mut()
+                && !text.ends_with(char::is_whitespace)
+                && line.last().is_some_and(|r| r.text.ends_with(' '))
+            {
+                text.push(' ');
+            }
+            out.extend(read);
+        }
+        return out;
+    }
+    line_in_reading_order(runs)
+}
+
+/// One right-to-left line's runs (left to right on the page) in reading order.
+fn line_in_reading_order<'a>(runs: &'a [Run<'a>]) -> Vec<(String, &'a Block)> {
     // Each run's text without the separating space, and whether a space followed it on the page.
     let parts: Vec<(&str, bool, &Block)> = runs.iter().map(|r| (r.text.trim_end_matches(' '), r.text.ends_with(' '), r.block)).collect();
     let ltr = |t: &str| !t.chars().any(is_rtl_letter) && t.chars().any(char::is_alphanumeric);
@@ -378,13 +411,25 @@ fn margins(page: &Page) -> [i64; 4] {
 /// the column, centred when it is clear of both edges by about as much, at the end edge when only
 /// that one is reached. Word reads `left`/`right` alignment and indents from the start edge in a
 /// right-to-left paragraph, as it does `start`/`end`.
-fn placement(rect: [f64; 4], column: [f64; 2], size: f64, rtl: bool, before: f64) -> String {
+/// `pitch` (points, 0 for none) is the distance between its rows' baselines, written as an "at least"
+/// line spacing: the rows keep the PDF's spacing, and a taller face on the reader's machine still
+/// fits. A list item (`hanging`: its text's indent and its marker's hang, in twips) hangs its
+/// marker at that indent instead of taking one from its place.
+fn placement(rect: [f64; 4], column: [f64; 2], size: f64, rtl: bool, before: f64, pitch: f64, hanging: Option<(i64, i64)>) -> String {
     let tol = if size.is_finite() { (size * 0.75).clamp(3.0, 12.0) } else { 6.0 };
     let (left_gap, right_gap) = (rect[0] - column[0], column[1] - rect[2]);
     let (start, end) = if rtl { (right_gap, left_gap) } else { (left_gap, right_gap) };
     let rows = size.is_finite() && size > 0.0 && rect[3] - rect[1] > size * 1.6;
     let twips = |pt: f64| if pt.is_finite() { (pt * 20.0).round().clamp(0.0, 31680.0) as i64 } else { 0 };
-    let mut s = format!("<w:spacing w:before=\"{}\" w:after=\"0\"/>", twips(before).min(2880));
+    let line = if pitch.is_finite() && pitch > 0.0 {
+        format!(" w:line=\"{}\" w:lineRule=\"atLeast\"", twips(pitch).clamp(20, 31680))
+    } else {
+        String::new()
+    };
+    let mut s = format!("<w:spacing w:before=\"{}\" w:after=\"0\"{line}/>", twips(before).min(2880));
+    if let Some((left, hang)) = hanging {
+        s.push_str(&format!("<w:ind w:left=\"{left}\" w:hanging=\"{hang}\"/>"));
+    }
     if !(start.is_finite() && end.is_finite()) {
         return s;
     }
@@ -396,10 +441,79 @@ fn placement(rect: [f64; 4], column: [f64; 2], size: f64, rtl: bool, before: f64
         s.push_str("<w:jc w:val=\"center\"/>");
     } else if end <= tol {
         s.push_str("<w:jc w:val=\"right\"/>");
-    } else if start > tol {
+    } else if start > tol && hanging.is_none() {
         s.push_str(&format!("<w:ind w:left=\"{}\"/>", twips(start)));
     }
     s
+}
+
+/// The line spacing of a paragraph: its blocks' own, or that of its runs on different rows (a
+/// paragraph joined from wrapped lines).
+fn paragraph_pitch(runs: &[Run]) -> f64 {
+    if let Some(p) = runs.iter().map(|r| r.block.line_pitch).find(|p| p.is_finite() && *p > 0.0) {
+        return p;
+    }
+    let size = runs.iter().map(|r| r.block.size).find(|s| s.is_finite() && *s > 0.0).unwrap_or(12.0);
+    line_pitch(&runs.iter().map(|r| r.block.rect).collect::<Vec<_>>(), size)
+}
+
+/// The lists of a Word document: each list its own numbering instance (`w:num`), so a list that
+/// starts again starts from its own first number; each kind of marker one definition.
+#[derive(Default)]
+struct Lists {
+    kinds: Vec<ListKind>,
+    /// Each instance: the definition (index into `kinds`) and its first number.
+    nums: Vec<(usize, u32)>,
+    /// The list the last paragraph belonged to (its kind and `w:numId`), which the next item of
+    /// the same kind continues.
+    open: Option<(ListKind, usize)>,
+}
+
+impl Lists {
+    /// The `w:numId` of an item of `kind` numbered `number`: the open list's when it continues it.
+    fn item(&mut self, kind: ListKind, number: u32) -> usize {
+        if let Some((open, id)) = self.open
+            && open == kind
+        {
+            return id;
+        }
+        let definition = self.kinds.iter().position(|k| *k == kind).unwrap_or_else(|| {
+            self.kinds.push(kind);
+            self.kinds.len() - 1
+        });
+        self.nums.push((definition, number.max(1)));
+        let id = self.nums.len();
+        self.open = Some((kind, id));
+        id
+    }
+
+    /// `numbering.xml`, or `None` when the document has no list.
+    fn xml(&self) -> Option<String> {
+        if self.nums.is_empty() {
+            return None;
+        }
+        let mut s = String::from(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<w:numbering xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">",
+        );
+        for (i, kind) in self.kinds.iter().enumerate() {
+            let (format, text) = match kind {
+                ListKind::Bullet(c) => ("bullet", c.to_string()),
+                ListKind::Number(mark) => ("decimal", format!("%1{mark}")),
+            };
+            s.push_str(&format!(
+                "<w:abstractNum w:abstractNumId=\"{i}\"><w:multiLevelType w:val=\"singleLevel\"/><w:lvl w:ilvl=\"0\"><w:start w:val=\"1\"/><w:numFmt w:val=\"{format}\"/><w:lvlText w:val=\"{}\"/><w:lvlJc w:val=\"left\"/></w:lvl></w:abstractNum>",
+                esc_attr(&text)
+            ));
+        }
+        for (k, (definition, start)) in self.nums.iter().enumerate() {
+            s.push_str(&format!(
+                "<w:num w:numId=\"{}\"><w:abstractNumId w:val=\"{definition}\"/><w:lvlOverride w:ilvl=\"0\"><w:startOverride w:val=\"{start}\"/></w:lvlOverride></w:num>",
+                k + 1
+            ));
+        }
+        s.push_str("</w:numbering>");
+        Some(s)
+    }
 }
 
 /// The page colour of a Word document: Word has one background for the whole document, so it
@@ -434,6 +548,48 @@ fn word_lang(tag: &str) -> String {
     format!("<w:lang {attribute}=\"{}\"/>", esc(tag))
 }
 
+/// A paragraph that is a list item: its marker's kind (`None` for one kept as typed), number, and
+/// the indent of its text and the hang of its marker (twips). A numbered or bulleted item loses its
+/// marker from `ordered` (Word draws it); one kept as typed has a tab after it, to the hang. The
+/// hang is how far the text starts after the marker on the page when they are runs of their own,
+/// a quarter inch otherwise.
+fn list_item(ordered: &mut Vec<(String, &Block)>, rect: [f64; 4], column: [f64; 2], rtl: bool) -> Option<(Option<ListKind>, u32, (i64, i64))> {
+    let (first, first_block) = ordered.first().map(|(t, b)| (t.clone(), *b))?;
+    // A number marker drawn alone in a right-to-left line shows its mark first (`.1`): read it as typed.
+    let first = match number_marker(first_block) {
+        Some(typed) if rtl && first.trim() == first_block.text.trim() && ordered.len() > 1 => format!("{typed} "),
+        _ => first,
+    };
+    let marker = list_marker(&first)?;
+    // How far a box's start edge (its right in a right-to-left paragraph) is from the column's.
+    let from_start = |r: [f64; 4]| if rtl { column[1] - r[2] } else { r[0] - column[0] };
+    let twips = |pt: f64| if pt.is_finite() { (pt * 20.0).round().clamp(0.0, 31680.0) as i64 } else { 0 };
+    let rest = first.get(marker.text_start..).unwrap_or_default().to_owned();
+    let marker_at = from_start(first_block.rect).min(from_start(rect)).max(0.0);
+    // The marker alone in its run: the text's run says where the text starts.
+    let text_at = rest.trim().is_empty().then(|| ordered.get(1).map(|(_, b)| from_start(b.rect))).flatten();
+    let hang = text_at.map(|t| twips(t - marker_at)).filter(|h| (60..=2880).contains(h)).unwrap_or(360);
+    let indent = twips(marker_at).saturating_add(hang);
+    match marker.kind {
+        Some(_) => {
+            if rest.trim().is_empty() {
+                ordered.remove(0);
+                if let Some((text, _)) = ordered.first_mut() {
+                    *text = text.trim_start().to_owned();
+                }
+            } else if let Some((text, _)) = ordered.first_mut() {
+                *text = rest;
+            }
+        }
+        None => {
+            if let Some((text, _)) = ordered.first_mut() {
+                *text = format!("{}\t{}", first.get(..marker.marker_end).unwrap_or_default().trim_start(), rest);
+            }
+        }
+    }
+    Some((marker.kind, marker.number, (indent, hang)))
+}
+
 /// A Word document (.docx, Office Open XML). Ordinary pages flow as paragraphs and tables;
 /// pages with rotated text, or text that overlaps artwork, use floating shapes to retain their layout.
 pub fn docx(pages: &[Page], title: &str) -> Vec<u8> {
@@ -449,6 +605,7 @@ pub fn docx_with_language(pages: &[Page], title: &str, language: Option<&str>) -
     // Word needs a paragraph between adjacent tables and after the last one in the body.
     let mut after_table = false;
     let mut shape_id = 0usize;
+    let mut lists = Lists::default();
     for (page_index, page) in pages.iter().enumerate() {
         let (pw, _) = word_page_size(page);
         let [_, right_margin, _, left_margin] = margins(page);
@@ -482,8 +639,24 @@ pub fn docx_with_language(pages: &[Page], title: &str, language: Option<&str>) -
                             .unwrap_or_default();
                         let size = runs.iter().map(|r| r.block.size).find(|s| s.is_finite()).unwrap_or(12.0);
                         let before = gap_before(rect[3], rect[1], size);
-                        body.push_str(&format!("<w:p><w:pPr>{style}{}{}</w:pPr>", bidi_ppr(rtl), placement(rect, column, size, rtl, before)));
-                        for (text, block) in runs_in_reading_order(runs, rtl) {
+                        let mut ordered = runs_in_reading_order(runs, rtl);
+                        let item = if *lvl == 0 { list_item(&mut ordered, rect, column, rtl) } else { None };
+                        let numbering = match item {
+                            Some((Some(kind), number, _)) => {
+                                format!("<w:numPr><w:ilvl w:val=\"0\"/><w:numId w:val=\"{}\"/></w:numPr>", lists.item(kind, number))
+                            }
+                            _ => {
+                                lists.open = None;
+                                String::new()
+                            }
+                        };
+                        let hanging = item.map(|(_, _, hanging)| hanging);
+                        body.push_str(&format!(
+                            "<w:p><w:pPr>{style}{numbering}{}{}</w:pPr>",
+                            bidi_ppr(rtl),
+                            placement(rect, column, size, rtl, before, paragraph_pitch(runs), hanging)
+                        ));
+                        for (text, block) in ordered {
                             body.push_str(&run_xml(&text, &block.font, block.size, block.bold, block.italic, block.color));
                         }
                         body.push_str("</w:p>");
@@ -492,8 +665,9 @@ pub fn docx_with_language(pages: &[Page], title: &str, language: Option<&str>) -
                         if after_table {
                             body.push_str("<w:p/>");
                         }
-                        // A table follows its own gap; its rows place themselves.
+                        // A table follows its own gap; its rows place themselves. It ends a list.
                         gap_before(t.rect[3], t.rect[1], 0.0);
+                        lists.open = None;
                         body.push_str(&docx_table(t));
                     }
                     Item::Img(im) => {
@@ -505,7 +679,8 @@ pub fn docx_with_language(pages: &[Page], title: &str, language: Option<&str>) -
                             let k = (text_w / w).min(1.0);
                             let (cx, cy) = (emu(w * k), emu(h * k));
                             // A picture keeps its place across the column, as a paragraph does.
-                            let ppr = placement(im.rect, column, 12.0, false, gap_before(im.rect[3], im.rect[1], 0.0));
+                            let ppr = placement(im.rect, column, 12.0, false, gap_before(im.rect[3], im.rect[1], 0.0), 0.0, None);
+                            lists.open = None;
                             body.push_str(&format!("<w:p><w:pPr>{ppr}</w:pPr><w:r><w:drawing><wp:inline><wp:extent cx=\"{cx}\" cy=\"{cy}\"/>"));
                             body.push_str(&picture_xml(n, &name, (cx, cy), None));
                             body.push_str("</wp:inline></w:drawing></w:r></w:p>");
@@ -558,6 +733,10 @@ xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawin
         });
         pkg.binary(&format!("word/media/{name}"), image_mime(im.ext), im.bytes.to_vec());
     }
+    let numbering = lists.xml();
+    if numbering.is_some() {
+        doc_rels.items.push(RelOut { id: "rIdNumbering".into(), ty: format!("{RT_BASE}numbering"), target: "numbering.xml".into(), external: false });
+    }
     if page_colour.is_some() {
         doc_rels.items.push(RelOut { id: "rIdSettings".into(), ty: format!("{RT_BASE}settings"), target: "settings.xml".into(), external: false });
     }
@@ -575,6 +754,9 @@ xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawin
     pkg.xml_part("docProps/core.xml", "application/vnd.openxmlformats-package.core-properties+xml", core_properties_xml(title));
     pkg.xml_part("word/document.xml", "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml", doc.into_bytes());
     pkg.xml_part("word/styles.xml", "application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml", styles.into_bytes());
+    if let Some(numbering) = numbering {
+        pkg.xml_part("word/numbering.xml", "application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml", numbering.into_bytes());
+    }
     if page_colour.is_some() {
         let mut settings = Writer::document();
         settings.open("w:settings", &[("xmlns:w", "http://schemas.openxmlformats.org/wordprocessingml/2006/main")]);

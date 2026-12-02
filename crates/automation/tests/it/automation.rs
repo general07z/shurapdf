@@ -10326,7 +10326,7 @@ schedule, Blue Finch Studio, who agree as follows to rent the upper rooms for th
 
 /// A bulleted list drawn as Word draws one, each bullet in the Symbol font (read as U+F0B7, as
 /// Word maps it) a tab stop before its item's text, reaches Word as one paragraph per item and
-/// not as a two-column table.
+/// not as a two-column table: a Word bulleted list, whose numbering draws the bullet.
 #[test]
 fn exporting_to_word_keeps_a_bulleted_list_as_paragraphs() {
     let dir = workdir("bulleted-list-word");
@@ -10344,12 +10344,14 @@ fn exporting_to_word_keeps_a_bulleted_list_as_paragraphs() {
         word_paragraph_texts(&dir.join("list.docx")),
         [
             "The tenant looks after:",
-            "\u{F0B7} the stairs and the landing;",
-            "\u{F0B7} the shared yard and its gate;",
-            "\u{F0B7} the bins, every week.",
+            "the stairs and the landing;",
+            "the shared yard and its gate;",
+            "the bins, every week.",
             "Rent is paid monthly in advance."
         ]
     );
+    let zip = std::fs::read(dir.join("list.docx")).unwrap();
+    assert!(zip.windows(b"word/numbering.xml".len()).any(|w| w == b"word/numbering.xml"), "the items are a Word list");
 }
 
 /// Hundreds of calculations run on opening and again after a change through the tools. The

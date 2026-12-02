@@ -22,6 +22,26 @@ pub struct Block {
     /// `ABCDEF+SimplifiedArabic`); empty when the PDF names none. Office formats name it on the
     /// text so the reader's copy of the font draws it, not their default font.
     pub font: String,
+    /// The distance between the baselines of the block's rows in points: its line spacing; 0 for
+    /// one row, or when the rows are too uneven to say.
+    pub line_pitch: f64,
+}
+
+/// The line spacing of a paragraph whose rows fill `rows` (points, y up): the median distance
+/// between the bottoms of neighbouring rows, top to bottom; boxes on one row (within a third of
+/// `size`) count once. 0 for one row, and when it is not between half and four times the text
+/// `size` (rows set apart by a gap, or overlapping).
+pub fn line_pitch(rows: &[[f64; 4]], size: f64) -> f64 {
+    if !(size.is_finite() && size > 0.0) {
+        return 0.0;
+    }
+    let mut bottoms: Vec<f64> = rows.iter().map(|r| r[1]).filter(|y| y.is_finite()).collect();
+    bottoms.sort_by(|a, b| b.total_cmp(a));
+    bottoms.dedup_by(|b, a| (*a - *b).abs() < size / 3.0);
+    let mut steps: Vec<f64> = bottoms.windows(2).map(|w| w[0] - w[1]).collect();
+    steps.sort_by(f64::total_cmp);
+    let Some(&pitch) = steps.get(steps.len() / 2) else { return 0.0 };
+    if (size * 0.5..=size * 4.0).contains(&pitch) { pitch } else { 0.0 }
 }
 
 /// An image of a page.
@@ -207,6 +227,12 @@ fn continued_from(blocks: &[Block]) -> Vec<Option<usize>> {
     for (bullet, text) in super::flow::bullet_items(blocks) {
         if let Some(slot @ None) = from.get_mut(text) {
             *slot = Some(bullet);
+        }
+    }
+    // A right-to-left item's marker, at the right end of its line, continues the item's text.
+    for (text, marker) in super::flow::rtl_marker_items(blocks) {
+        if let Some(slot @ None) = from.get_mut(marker) {
+            *slot = Some(text);
         }
     }
     from
@@ -445,7 +471,8 @@ fn tables_by_left_edges(blocks: &[Block], rules: &[[f64; 4]]) -> (Vec<Table>, Ve
     let mut consumed = vec![false; blocks.len()];
     // A list's bullets are not cells: beside their items' text they read as a two-column table.
     let mut bullet = vec![false; blocks.len()];
-    for (i, _) in super::flow::bullet_items(blocks) {
+    let rtl_markers = super::flow::rtl_marker_items(blocks).into_iter().map(|(_, marker)| marker);
+    for i in super::flow::bullet_items(blocks).into_iter().map(|(bullet, _)| bullet).chain(rtl_markers) {
         if let Some(b) = bullet.get_mut(i) {
             *b = true;
         }
