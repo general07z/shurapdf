@@ -434,7 +434,7 @@ fn placement(rect: [f64; 4], column: [f64; 2], size: f64, rtl: bool, before: f64
     } else {
         String::new()
     };
-    let mut s = format!("<w:spacing w:before=\"{}\" w:after=\"0\"{line}/>", twips(before).min(2880));
+    let mut s = format!("<w:spacing w:before=\"{}\" w:after=\"0\"{line}/>", twips(before));
     if let Some((left, hang)) = hanging {
         s.push_str(&format!("<w:ind w:left=\"{left}\" w:hanging=\"{hang}\"/>"));
     }
@@ -453,6 +453,48 @@ fn placement(rect: [f64; 4], column: [f64; 2], size: f64, rtl: bool, before: f64
         s.push_str(&format!("<w:ind w:left=\"{}\"/>", twips(start)));
     }
     s
+}
+
+/// What a page's text says about its rows, by text size: the line pitch of its paragraphs of several
+/// rows, and the glyph height of its rows.
+struct PageRows {
+    /// (size, pitch) of each block of several rows.
+    pitches: Vec<(f64, f64)>,
+    /// (size, height) of each block of one row.
+    glyphs: Vec<(f64, f64)>,
+}
+
+impl PageRows {
+    /// The median of `values` for text of about `size` (within half a point).
+    fn median(values: &[(f64, f64)], size: f64) -> Option<f64> {
+        let mut near: Vec<f64> = values.iter().filter(|(s, _)| (s - size).abs() <= 0.5).map(|(_, v)| *v).collect();
+        near.sort_by(f64::total_cmp);
+        near.get(near.len() / 2).copied()
+    }
+
+    /// The line pitch of the page's paragraphs of several rows in `size`, 0 when it has none.
+    fn pitch(&self, size: f64) -> f64 {
+        Self::median(&self.pitches, size).unwrap_or(0.0)
+    }
+
+    /// The height of a row's glyphs in `size`: the page's one-row text's, or the size itself.
+    fn glyphs(&self, size: f64) -> f64 {
+        Self::median(&self.glyphs, size).unwrap_or(size)
+    }
+}
+
+fn page_rows(page: &Page) -> PageRows {
+    let finite = |b: &&Block| b.size.is_finite() && b.size > 0.0 && b.rect.iter().all(|v| v.is_finite());
+    PageRows {
+        pitches: page.blocks.iter().filter(finite).filter(|b| b.line_pitch > 0.0).map(|b| (b.size, b.line_pitch)).collect(),
+        glyphs: page
+            .blocks
+            .iter()
+            .filter(finite)
+            .filter(|b| b.line_pitch <= 0.0 && b.rect[3] - b.rect[1] <= b.size * 1.6)
+            .map(|b| (b.size, b.rect[3] - b.rect[1]))
+            .collect(),
+    }
 }
 
 /// The line spacing of a paragraph: its blocks' own, or that of its runs on different rows (a
@@ -676,11 +718,19 @@ pub fn docx_with_language(pages: &[Page], title: &str, language: Option<&str>) -
         // which the gap before the next paragraph is measured from.
         let column = [left_margin as f64 / 20.0, page.width - right_margin as f64 / 20.0];
         let mut last_bottom: Option<f64> = None;
-        let mut gap_before = |top: f64, bottom: f64, size: f64| {
-            let gap = last_bottom.map_or(0.0, |b| b - top - size * 0.2);
+        // Space before a picture or a table: the page's gap above it.
+        let mut gap_before = |top: f64, bottom: f64, line: Option<(f64, f64)>| {
+            // Before a line of text, from the bottom of what came last to the bottom of its first
+            // row (its top less a row's glyph height), less the height Word gives the line: Word
+            // stacks line boxes, which are taller than the glyphs they hold.
+            let gap = last_bottom.map_or(0.0, |b| match line {
+                Some((glyphs, line)) => b - (top - glyphs) - line,
+                None => b - top,
+            });
             last_bottom = Some(bottom);
             if gap.is_finite() { gap.max(0.0) } else { 0.0 }
         };
+        let rows = page_rows(page);
         if positioned(page) {
             body.push_str(&positioned_page(page, &mut media, &mut shape_id));
             after_table = false;
@@ -700,7 +750,12 @@ pub fn docx_with_language(pages: &[Page], title: &str, language: Option<&str>) -
                             .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])
                             .unwrap_or_default();
                         let size = runs.iter().map(|r| r.block.size).find(|s| s.is_finite()).unwrap_or(12.0);
-                        let before = gap_before(rect[3], rect[1], size);
+                        // The paragraph's line height: its own rows' pitch, or that of the page's
+                        // paragraphs in its size; a row's glyph height, from the page's one-row text.
+                        let own = paragraph_pitch(runs);
+                        let pitch = if own > 0.0 { own } else { rows.pitch(size) };
+                        let line = if pitch > 0.0 { pitch } else { size * 1.2 };
+                        let before = gap_before(rect[3], rect[1], Some((rows.glyphs(size), line)));
                         let mut ordered = runs_in_reading_order(runs, rtl);
                         let item = if *lvl == 0 { list_item(&mut ordered, rect, column, rtl) } else { None };
                         let numbering = match item {
@@ -718,7 +773,7 @@ pub fn docx_with_language(pages: &[Page], title: &str, language: Option<&str>) -
                         body.push_str(&format!(
                             "<w:p><w:pPr>{style}{numbering}{}{}</w:pPr>",
                             bidi_ppr(rtl),
-                            placement(rect, column, size, rtl, before, paragraph_pitch(runs), hanging)
+                            placement(rect, column, size, rtl, before, pitch, hanging)
                         ));
                         for (text, block) in ordered {
                             body.push_str(&run_xml(&text, &block.font, block.size, block.bold, block.italic, block.color));
@@ -730,7 +785,7 @@ pub fn docx_with_language(pages: &[Page], title: &str, language: Option<&str>) -
                             body.push_str("<w:p/>");
                         }
                         // A table follows its own gap; its rows place themselves. It ends a list.
-                        gap_before(t.rect[3], t.rect[1], 0.0);
+                        gap_before(t.rect[3], t.rect[1], None);
                         lists.open = None;
                         body.push_str(&docx_table(t));
                     }
@@ -746,13 +801,13 @@ pub fn docx_with_language(pages: &[Page], title: &str, language: Option<&str>) -
                             // A picture keeps its place across the column, as a paragraph does; one
                             // that reaches past the column (a letterhead) reaches past the margins
                             // as far, through negative indents.
-                            let before = gap_before(im.rect[3], im.rect[1], 0.0);
+                            let before = gap_before(im.rect[3], im.rect[1], None);
                             let past = [column[0] - im.rect[0], im.rect[2] - column[1]];
                             let ppr = if past.iter().any(|p| p.is_finite() && *p > 1.0) {
                                 let out = |p: f64| if p.is_finite() { (p.max(0.0) * 20.0).round().min(31680.0) as i64 } else { 0 };
                                 format!(
                                     "<w:spacing w:before=\"{}\" w:after=\"0\"/><w:ind w:left=\"{}\" w:right=\"{}\"/>",
-                                    out(before).min(2880),
+                                    out(before),
                                     -out(past[0]),
                                     -out(past[1])
                                 )
