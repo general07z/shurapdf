@@ -2134,3 +2134,56 @@ fn a_double_bordered_table_is_one_grid_of_its_cells() {
     assert!(found[0].rows.iter().all(|r| r.len() == 4 && r.iter().all(|c| c.text.starts_with("خلية"))), "{:?}", found[0].rows);
     assert!(consumed.iter().all(|c| *c));
 }
+
+/// Found by the round-trip corpus (synthetic documents through LibreOffice, the export and back):
+/// - a table sat as far above its place as the page's gap over it, which a table has no space before
+///   to keep: an empty paragraph of exactly that height now stands before it;
+/// - a page whose paragraphs all have several rows measured its rows' glyph height as the text size,
+///   not the rows' own, so every paragraph's space before was off by the difference;
+/// - signatures set as a label row over a name row in three centred columns came out as six
+///   paragraphs one under another: they are a borderless table of two rows, centred.
+#[test]
+fn round_trip_corpus_table_gap_row_glyphs_and_centred_signature_rows() {
+    let page = |blocks: Vec<Block>, rules: Vec<[f64; 4]>| Page { width: 612.0, height: 792.0, blocks, rules, ..Page::default() };
+    // A paragraph, then 15.6 pt lower a ruled table of two cells.
+    let rules = vec![
+        [72.0, 659.75, 300.0, 660.25],
+        [72.0, 619.75, 300.0, 620.25],
+        [71.75, 620.0, 72.25, 660.0],
+        [185.75, 620.0, 186.25, 660.0],
+        [299.75, 620.0, 300.25, 660.0],
+    ];
+    let blocks = vec![line("Before the table.", 72.0, 300.0, 675.6), line("one", 80.0, 120.0, 640.0), line("two", 190.0, 230.0, 640.0)];
+    let xml = part(&docx(&[page(blocks, rules)], "Gap"), "word/document.xml");
+    let before_table = xml.split("<w:tbl>").next().unwrap_or_default();
+    assert!(
+        before_table.ends_with("<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\" w:line=\"312\" w:lineRule=\"exact\"/></w:pPr></w:p>"),
+        "{xml}"
+    );
+
+    // Two paragraphs of three rows, 20 pt apart, rows 18 pt tall (12 pt text): 30 pt between them.
+    let para = |text: &str, top: f64| Block { rect: [72.0, top - 58.0, 540.0, top], line_pitch: 20.0, ..line(text, 0.0, 0.0, 0.0) };
+    let xml = part(
+        &docx(&[page(vec![para("First paragraph over three rows.", 700.0), para("Second paragraph over three rows.", 612.0)], Vec::new())], "Rows"),
+        "word/document.xml",
+    );
+    // Step from the first's last row (bottom 642) to the second's first (612 - 18 = 594): 48, less the 20 pt line.
+    assert!(xml.contains("<w:spacing w:before=\"560\" w:after=\"0\" w:line=\"400\" w:lineRule=\"atLeast\"/>"), "{xml}");
+
+    // Label row over name row, three centred columns, at the foot of the page.
+    let cell = |text: &str, x: f64, w: f64, top: f64| line(text, x - w / 2.0, x + w / 2.0, top);
+    let blocks = vec![
+        cell("أعده", 450.0, 30.0, 200.0),
+        cell("راجعه", 306.0, 36.0, 200.0),
+        cell("اعتمده", 160.0, 40.0, 200.0),
+        cell("موظف القسم", 450.0, 70.0, 182.0),
+        cell("رئيس القسم", 306.0, 66.0, 182.0),
+        cell("مدير الإدارة", 160.0, 74.0, 182.0),
+    ];
+    let xml = part(&docx(&[page(blocks, Vec::new())], "Sign"), "word/document.xml");
+    assert_eq!(xml.matches("<w:tbl>").count(), 1, "{xml}");
+    assert_eq!(xml.matches("<w:tr>").count(), 2, "{xml}");
+    let texts: Vec<&str> = xml.split("<w:t xml:space=\"preserve\">").skip(1).map(|t| t.split("</w:t>").next().unwrap()).collect();
+    assert_eq!(texts, ["أعده", "راجعه", "اعتمده", "موظف القسم", "رئيس القسم", "مدير الإدارة"], "read from the right, row by row");
+    assert_eq!(xml.matches("<w:jc w:val=\"center\"/>").count(), 6, "{xml}");
+}

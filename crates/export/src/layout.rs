@@ -414,6 +414,118 @@ fn lead_ins_joined<'a>(paras: Vec<Vec<Run<'a>>>) -> Vec<Vec<Run<'a>>> {
         .collect()
 }
 
+/// Rows of short blocks set apart across the page, one under another, each block centred over the
+/// one below (a letter's signatures: a label row over a name row, in three columns), as a borderless
+/// table whose cells are centred, so they stay side by side and in their rows. Two rows or more of
+/// the same number of blocks, each a line, two sizes or more apart, with no text under them in their
+/// columns. They are marked in `consumed`.
+pub(crate) fn centred_columns(blocks: &[Block], consumed: &mut [bool]) -> Vec<Table> {
+    let one_row = |i: usize, b: &Block| {
+        !consumed.get(i).copied().unwrap_or(true)
+            && b.rotation.abs() <= 0.1
+            && b.size.is_finite()
+            && b.size > 0.0
+            && !b.text.trim().is_empty()
+            && b.rect[3] - b.rect[1] <= b.size * 1.6
+    };
+    let mut order: Vec<usize> = blocks.iter().enumerate().filter(|(i, b)| one_row(*i, b)).map(|(i, _)| i).collect();
+    order.sort_by(|a, b| blocks[*b].rect[3].total_cmp(&blocks[*a].rect[3]).then(blocks[*a].rect[0].total_cmp(&blocks[*b].rect[0])));
+    // Rows: blocks on one line, two or more, each two sizes or more from the next.
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    for &i in &order {
+        let joins = rows.last().and_then(|r| r.first()).is_some_and(|&f| (blocks[f].rect[3] - blocks[i].rect[3]).abs() <= blocks[f].size * 0.5);
+        match rows.last_mut() {
+            Some(r) if joins => r.push(i),
+            _ => rows.push(vec![i]),
+        }
+    }
+    for r in &mut rows {
+        r.sort_by(|a, b| blocks[*a].rect[0].total_cmp(&blocks[*b].rect[0]));
+    }
+    let apart = |r: &[usize]| {
+        r.len() >= 2 && r.windows(2).all(|w| blocks[w[1]].rect[0] - blocks[w[0]].rect[2] >= 2.0 * blocks[w[0]].size.max(blocks[w[1]].size))
+    };
+    let centre = |i: usize| (blocks[i].rect[0] + blocks[i].rect[2]) / 2.0;
+    // Two rows go together when the second is the next line down and their blocks stand one over
+    // another, centre over centre.
+    let follows = |a: &[usize], b: &[usize]| {
+        let (Some(&fa), Some(&fb)) = (a.first(), b.first()) else { return false };
+        let size = blocks[fa].size.max(blocks[fb].size);
+        let gap = blocks[fa].rect[1] - blocks[fb].rect[3];
+        a.len() == b.len()
+            && (-size * 0.2..=size * 1.6).contains(&gap)
+            && a.iter().zip(b).all(|(&x, &y)| (centre(x) - centre(y)).abs() <= size.max(4.0))
+    };
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k < rows.len() {
+        let mut end = k + 1;
+        if apart(&rows[k]) {
+            while end < rows.len() && apart(&rows[end]) && follows(&rows[end - 1], &rows[end]) {
+                end += 1;
+            }
+        }
+        let run = &rows[k..end];
+        // Nothing under the last row in its columns: the foot of a letter, not the top of a page in columns.
+        let last = run.last().is_some_and(|r| {
+            r.iter().all(|&j| {
+                let m = &blocks[j];
+                !blocks.iter().enumerate().any(|(q, b)| {
+                    !run.iter().flatten().any(|x| *x == q) && b.rect[3] < m.rect[1] && b.rect[2].min(m.rect[2]) > b.rect[0].max(m.rect[0])
+                })
+            })
+        });
+        if run.len() >= 2 && last {
+            let n = run[0].len();
+            // Column edges: halfway between neighbouring columns' text, and a little past the outer ones.
+            let span = |c: usize| {
+                run.iter()
+                    .filter_map(|r| r.get(c))
+                    .map(|&j| (blocks[j].rect[0], blocks[j].rect[2]))
+                    .fold((f64::MAX, f64::MIN), |a, v| (a.0.min(v.0), a.1.max(v.1)))
+            };
+            let mut cols = vec![span(0).0 - 12.0];
+            for c in 1..n {
+                cols.push((span(c - 1).1 + span(c).0) / 2.0);
+            }
+            let right = span(n - 1).1 + 12.0;
+            let table_rows: Vec<Vec<Cell>> = run
+                .iter()
+                .map(|r| {
+                    r.iter()
+                        .map(|&j| {
+                            let b = &blocks[j];
+                            Cell {
+                                text: b.text.trim().to_string(),
+                                size: b.size,
+                                bold: b.bold,
+                                italic: b.italic,
+                                color: b.color,
+                                font: b.font.clone(),
+                                centred: true,
+                                before: 0.0,
+                                span: 1,
+                                vmerge: None,
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            let rtl = run.iter().flatten().filter(|&&j| super::as_docx::reads_rtl(&blocks[j].text)).count() * 2 > run.iter().flatten().count();
+            let top = run.iter().flatten().map(|&j| blocks[j].rect[3]).fold(f64::MIN, f64::max);
+            let bottom = run.iter().flatten().map(|&j| blocks[j].rect[1]).fold(f64::MAX, f64::min);
+            for &j in run.iter().flatten() {
+                if let Some(c) = consumed.get_mut(j) {
+                    *c = true;
+                }
+            }
+            out.push(Table { rect: [cols[0], bottom, right, top], cols, rows: table_rows, ruled: None, rtl, heights: Vec::new() });
+        }
+        k = end;
+    }
+    out
+}
+
 /// Short blocks set side by side on the same rows, apart from each other (the signature blocks at
 /// the foot of a letter: a name and a title in each column), as a borderless table of one row, so
 /// they stay side by side rather than one under another. At least two blocks, one of them of
@@ -1330,6 +1442,7 @@ pub(crate) fn page_items<'a>(p: &'a Page, body: f64, skip: &[bool]) -> Vec<Item<
     for (c, s) in consumed.iter_mut().zip(skip) {
         *c |= *s;
     }
+    tables.extend(centred_columns(&p.blocks, &mut consumed));
     tables.extend(side_by_side(&p.blocks, &mut consumed));
     // A paragraph sits where its first run does: its other runs follow along its line and the
     // lines it wraps onto.
