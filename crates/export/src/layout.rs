@@ -746,9 +746,10 @@ pub(crate) fn tables(blocks: &[Block], rules: &[[f64; 4]]) -> (Vec<Table>, Vec<b
 }
 
 /// How far apart (points) two lines may be and still be one edge of a ruled grid: a table drawn with
-/// double borders, or with cell spacing, draws each cell as a box of its own a point or two inside the
-/// table's frame and its neighbours' boxes, so each edge is two lines.
-const GRID_EDGE: f64 = 3.0;
+/// double borders, or with cell spacing, draws each cell as a box of its own inside the table's frame
+/// and apart from its neighbours' boxes, so each edge is two lines: about 2 pt apart in LibreOffice's
+/// PDF of a double border, 4.3 to 4.6 pt in Word's of cell spacing. No row of text is this short.
+const GRID_EDGE: f64 = 6.0;
 
 /// Most cells one ruled grid may have; a page of more is read as text.
 const MAX_GRID_CELLS: usize = 20_000;
@@ -825,6 +826,62 @@ fn clustered(mut xs: Vec<f64>, tol: f64) -> Vec<f64> {
         }
     }
     out.into_iter().map(|(m, _)| m).collect()
+}
+
+/// A cell's blocks in reading order: line by line from the top, and along each line from the right
+/// in a right-to-left table. Blocks whose middles are within half a line of each other are one line:
+/// a run in another font (a digit in a Latin face beside Arabic) sits a little higher or lower, and
+/// ordering by its top alone read it before the words on its left (Word's "موقع رقم 1:" came out as
+/// "1 موقع رقم :").
+fn cell_reading_order(blocks: &[Block], list: &[usize], rtl: bool) -> Vec<usize> {
+    let mid = |i: usize| blocks.get(i).map_or(0.0, |b| (b.rect[1] + b.rect[3]) / 2.0);
+    let mut by_top: Vec<usize> = list.to_vec();
+    by_top.sort_by(|&a, &b| mid(b).total_cmp(&mid(a)));
+    let mut lines: Vec<Vec<usize>> = Vec::new();
+    for i in by_top {
+        let size = blocks.get(i).map_or(0.0, |b| b.size.max(1.0));
+        match lines.last_mut() {
+            Some(line) if line.first().is_some_and(|&f| (mid(f) - mid(i)).abs() <= size * 0.5) => line.push(i),
+            _ => lines.push(vec![i]),
+        }
+    }
+    let edge = |i: usize, k: usize| blocks.get(i).map_or(0.0, |b| b.rect[k]);
+    for line in &mut lines {
+        if rtl {
+            line.sort_by(|&a, &b| edge(b, 2).total_cmp(&edge(a, 2)));
+        } else {
+            line.sort_by(|&a, &b| edge(a, 0).total_cmp(&edge(b, 0)));
+        }
+    }
+    lines.concat()
+}
+
+/// The text of a cell's blocks in reading order ([`cell_reading_order`]). Two blocks on one line are
+/// separated by a space where the source had one after the first ([`Block::space_around`]), or where
+/// the page leaves a word gap ([`WORD_GAP`]) between two boxes that are not degenerate (Word gives a
+/// colon in a Latin face a box 0.2 pt wide, far from the digit it is drawn against); none between a
+/// number and its colon. Blocks on different lines are separated by a space.
+fn cell_text(blocks: &[Block], list: &[usize]) -> String {
+    let mut text = String::new();
+    let mut prev: Option<&Block> = None;
+    for b in list.iter().filter_map(|&i| blocks.get(i)) {
+        let t = b.text.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if let Some(p) = prev {
+            let same_line = ((p.rect[1] + p.rect[3]) - (b.rect[1] + b.rect[3])).abs() / 2.0 <= p.size.max(b.size).max(1.0) * 0.5;
+            let size = p.size.max(b.size);
+            let solid = |x: &Block| x.rect[2] - x.rect[0] > size * 0.05;
+            let gap = (b.rect[0] - p.rect[2]).max(p.rect[0] - b.rect[2]);
+            if !same_line || p.space_around[1] || (solid(p) && solid(b) && gap > size * WORD_GAP) {
+                text.push(' ');
+            }
+        }
+        text.push_str(t);
+        prev = Some(b);
+    }
+    text
 }
 
 /// The table one grid of lines draws ([`ruled_grids`]), marking the blocks it takes in `used`.
@@ -934,13 +991,8 @@ fn grid_table(blocks: &[Block], hs: &[[f64; 4]], vs: &[[f64; 4]], used: &mut [bo
                 vmerge: merged.then_some(first),
             };
             if first && let Some(list) = held.get(&o) {
-                let mut list = list.clone();
-                // Top to bottom, then along the line in reading order.
-                list.sort_by(|&a, &b| {
-                    let (a, b) = (&blocks[a], &blocks[b]);
-                    b.rect[3].total_cmp(&a.rect[3]).then(if rtl { b.rect[2].total_cmp(&a.rect[2]) } else { a.rect[0].total_cmp(&b.rect[0]) })
-                });
-                let text: Vec<&str> = list.iter().map(|&i| blocks[i].text.trim()).filter(|t| !t.is_empty()).collect();
+                let list = cell_reading_order(blocks, list, rtl);
+                let text = cell_text(blocks, &list);
                 if let Some(&lead) = list.first() {
                     let b = &blocks[lead];
                     let (x0, x1) =
@@ -949,7 +1001,7 @@ fn grid_table(blocks: &[Block], hs: &[[f64; 4]], vs: &[[f64; 4]], used: &mut [bo
                     let tol = (b.size * 0.75).clamp(3.0, 12.0);
                     let (gl, gr) = (x0 - cell_left, cell_right - x1);
                     cell = Cell {
-                        text: text.join(" "),
+                        text,
                         size: b.size,
                         bold: b.bold,
                         italic: b.italic,

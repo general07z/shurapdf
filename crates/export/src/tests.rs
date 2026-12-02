@@ -2135,6 +2135,79 @@ fn a_double_bordered_table_is_one_grid_of_its_cells() {
     assert!(consumed.iter().all(|c| *c));
 }
 
+/// Found by the Council runner's export stage: Microsoft Word draws a table with cell spacing as its
+/// frame and, about 4.3 pt inside it, a box per cell, 4.56 pt from its neighbours' boxes, every edge
+/// a 0.48 pt filled bar cut into short pieces. Read with lines joined only 3 pt apart, each cell was a
+/// grid of its own and the table came out as fourteen narrow borderless columns.
+#[test]
+fn a_cell_spaced_table_from_word_is_one_grid_of_its_cells() {
+    let h = |x0: f64, x1: f64, y: f64| [x0, y, x1, y + 0.48];
+    let v = |x: f64, y0: f64, y1: f64| [x, y0, x + 0.48, y1];
+    let cells = [(73.1, 181.1), (185.69, 293.69), (298.25, 406.15), (410.71, 518.86)];
+    let rows = [(738.22, 715.18), (710.62, 686.62), (682.06, 658.06)];
+    // The frame, its sides cut at each row as Word cuts them.
+    let mut rules = vec![h(68.78, 523.66, 742.78), h(68.78, 523.66, 653.5)];
+    let mut y = 653.98;
+    for (top, bottom) in rows {
+        for (y0, y1) in [(y, bottom), (bottom, top + 0.48)] {
+            rules.extend([v(68.78, y0, y1), v(523.18, y0, y1)]);
+        }
+        y = top + 0.48;
+    }
+    rules.extend([v(68.78, y, 742.78), v(523.18, y, 742.78)]);
+    for (top, bottom) in rows {
+        for (x0, x1) in cells {
+            rules.extend([h(x0, x1 + 0.48, top), h(x0, x1 + 0.48, bottom), v(x0, bottom + 0.48, top), v(x1, bottom + 0.48, top)]);
+            // The corner squares Word draws where two bars meet: neither line is longer.
+            rules.push([x0, top, x0 + 0.48, top + 0.48]);
+        }
+    }
+    let mut blocks = Vec::new();
+    for (r, (top, _)) in rows.iter().enumerate() {
+        for (c, (x0, x1)) in cells.iter().enumerate() {
+            blocks.push(Block { rect: [x0 + 30.0, top - 16.0, x1 - 30.0, top - 4.0], ..line(&format!("قيمة {r}-{c}"), 0.0, 0.0, 0.0) });
+        }
+    }
+    let (found, consumed) = tables(&blocks, &rules);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].cols.len(), 4, "{:?}", found[0].cols);
+    assert_eq!(found[0].rows.len(), 3);
+    assert!(found[0].rows.iter().all(|r| r.len() == 4 && r.iter().all(|c| c.text.starts_with("قيمة"))), "{:?}", found[0].rows);
+    // The ruled grid, its row heights from the lines: not text that merely lines up.
+    assert_eq!(found[0].heights.len(), 3, "{:?}", found[0]);
+    assert!(found[0].ruled.is_some());
+    assert!(consumed.iter().all(|c| *c));
+}
+
+/// Found by the Council runner's export stage: Word draws "موقع رقم 1:" in a table cell as three
+/// pieces, the digit and colon in a Latin face, the digit's top 0.5 pt above the words'. Read by
+/// their tops first, the cell came out as "1 موقع رقم :"; it reads as typed, with the word space the
+/// page recorded after the words and none before the colon drawn against the digit (whose box Word
+/// makes 0.2 pt wide, 3 pt from the digit's).
+#[test]
+fn a_cell_of_arabic_words_a_digit_and_a_colon_reads_as_typed() {
+    let rules = vec![
+        [200.0, 780.0, 480.0, 780.5],
+        [200.0, 750.0, 480.0, 750.5],
+        [200.0, 750.0, 200.5, 780.5],
+        [340.0, 750.0, 340.5, 780.5],
+        [480.0, 750.0, 480.5, 780.5],
+    ];
+    let piece = |text: &str, x0: f64, x1: f64, y0: f64, y1: f64| Block { rect: [x0, y0, x1, y1], size: 11.0, ..line(text, 0.0, 0.0, 0.0) };
+    let blocks = vec![
+        piece("مملكة البحرين", 383.8, 433.2, 756.7, 769.0),
+        Block { space_around: [false, true], ..piece("موقع رقم", 285.3, 320.6, 756.8, 769.1) },
+        piece("1", 279.5, 285.4, 756.0, 769.5),
+        Block { space_around: [true, false], ..piece(":", 276.3, 276.5, 756.8, 769.1) },
+    ];
+    let (found, _) = tables(&blocks, &rules);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].rtl);
+    let texts: Vec<&str> = found[0].rows[0].iter().map(|c| c.text.as_str()).collect();
+    assert!(texts.contains(&"موقع رقم 1:"), "{texts:?}");
+    assert!(texts.contains(&"مملكة البحرين"), "{texts:?}");
+}
+
 /// Found by the round-trip corpus (synthetic documents through LibreOffice, the export and back):
 /// - a table sat as far above its place as the page's gap over it, which a table has no space before
 ///   to keep: an empty paragraph of exactly that height now stands before it;
