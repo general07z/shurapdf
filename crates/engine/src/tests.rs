@@ -15655,7 +15655,7 @@ fn exporting_splits_a_paragraph_at_its_list_items() {
     assert_eq!(texts, ["1- مراجعة العقد الحالي", "2- طلب عروض أسعار من الشركات المعتمدة لدى المجلس", "ملاحظات:"]);
     assert!((parts[2].rect[0] - 463.9).abs() < 0.01, "each part covers its own rows: {:?}", parts[2].rect);
     // No item after the first row, and no sentence ending short: the paragraph stays whole.
-    assert_eq!(compare::list_items_apart(block.clone(), "first row\nsecond row\nthird row\nfourth", &rows), [block.clone()]);
+    assert_eq!(compare::list_items_apart(block.clone(), "first row\nsecond row\nthird row\nfourth", &rows), std::slice::from_ref(&block));
     // A paragraph's short last line, ending a sentence, then the next paragraph at the same edge.
     let prose = [row(85.5, 522.0, 74.4), row(320.3, 522.0, 98.8), row(371.9, 522.0, 123.2), row(371.9, 522.0, 147.6)];
     let text = "نفيدكم بأنه بعد تركيب الشاشات واستخدام القاعة فعليا\nاستدعى إعادة تقييم الاحتياج الفني.\nوتشمل المتطلبات ما يلي\nوما بعدها";
