@@ -90,6 +90,10 @@ pub struct Cell {
     /// the others beside it (0 for most cells).
     pub before: f64,
     pub span: usize,
+    /// A cell merged with the ones below it, as a word processor merges cells down a column:
+    /// `Some(true)` starts the merge (this cell holds the text), `Some(false)` continues it (an empty
+    /// cell under it); `None` for a cell of one row.
+    pub vmerge: Option<bool>,
 }
 
 /// A table detected from the page's text layout: rows of cells, and the left edge of each
@@ -107,6 +111,9 @@ pub struct Table {
     /// text, and it reads from the right. `cols` and every row stay in page order, left to right,
     /// for the formats that place cells as drawn; Word writes it right to left (`bidiVisual`).
     pub rtl: bool,
+    /// The height of each row on the page (points), for the formats that keep it as a row's least
+    /// height; empty when the rows take their text's height.
+    pub heights: Vec<f64>,
 }
 
 /// What goes into the output, in order.
@@ -356,7 +363,13 @@ fn lead_ins_joined<'a>(paras: Vec<Vec<Run<'a>>>) -> Vec<Vec<Run<'a>>> {
                 && b.rect[3] - b.rect[1] > b.size * 1.6
                 && (b.rect[3] - l[3]).abs() <= tol
                 && rtl(p) == rtl(q)
-                && if rtl(q) { (b.rect[2] - l[2]).abs() <= 2.0 } else { (b.rect[0] - l[0]).abs() <= 2.0 }
+                // At the lead-in's start edge, or at the edge of one of its runs: a numbered heading's
+                // text after its number, which the paragraph's rows hang under.
+                && if rtl(q) {
+                    (b.rect[2] - l[2]).abs() <= 2.0 || p.iter().any(|r| (b.rect[2] - r.block.rect[2]).abs() <= 2.0)
+                } else {
+                    (b.rect[0] - l[0]).abs() <= 2.0 || p.iter().any(|r| (b.rect[0] - r.block.rect[0]).abs() <= 2.0)
+                }
         });
         if let Some(j) = host {
             into[i] = Some(j);
@@ -449,6 +462,7 @@ pub(crate) fn side_by_side(blocks: &[Block], consumed: &mut [bool]) -> Vec<Table
                     font: b.font.clone(),
                     centred: false,
                     before: (row_top - b.rect[3]).max(0.0),
+                    vmerge: None,
                     span: 1,
                 }
             })
@@ -485,11 +499,12 @@ pub(crate) fn side_by_side(blocks: &[Block], consumed: &mut [bool]) -> Vec<Table
                     font: String::new(),
                     centred: false,
                     before: 0.0,
+                    vmerge: None,
                     span: 1,
                 });
             }
         }
-        out.push(Table { rect, cols, rows: vec![row], ruled: None, rtl });
+        out.push(Table { rect, cols, rows: vec![row], ruled: None, rtl, heights: Vec::new() });
     }
     out
 }
@@ -606,23 +621,263 @@ fn ruled(blocks: &[Block], rules: &[[f64; 4]], rows: &[Vec<usize>], edges: &[f64
 /// are a table only when `rules` (the page's ruled lines) draw its grid. Returns the tables and,
 /// per block, whether a table consumed it (so `items` can drop it from the paragraph flow).
 pub(crate) fn tables(blocks: &[Block], rules: &[[f64; 4]]) -> (Vec<Table>, Vec<bool>) {
+    // Tables whose ruled lines draw their grid first (a spreadsheet or a form printed to PDF): their
+    // cells are where the lines put them, whatever their text's alignment. The rest of the page's
+    // text is read for tables by its alignment.
+    let (grids, in_grid) = ruled_grids(blocks, rules);
+    let (mut found, mut consumed) = tables_by_alignment(blocks, rules, &in_grid);
+    for (c, g) in consumed.iter_mut().zip(&in_grid) {
+        *c |= *g;
+    }
+    found.extend(grids);
+    (found, consumed)
+}
+
+/// Most cells one ruled grid may have; a page of more is read as text.
+const MAX_GRID_CELLS: usize = 20_000;
+
+/// The tables a page's ruled lines draw as grids ([`tables`]), and which blocks they hold. Lines that
+/// touch make one grid: its vertical lines are the column edges and its horizontal lines the row
+/// edges. Two neighbouring cells with no line between them are one cell, across (`span`) or down
+/// (`vmerge`), as a spreadsheet's merged cells are drawn. A block belongs to the cell its centre is
+/// in. A grid of one cell (a box round a paragraph), with no text, or whose merged cells are not
+/// rectangles, is not a table.
+pub(crate) fn ruled_grids(blocks: &[Block], rules: &[[f64; 4]]) -> (Vec<Table>, Vec<bool>) {
+    let mut used = vec![false; blocks.len()];
+    let mut out = Vec::new();
+    let finite = |r: &&[f64; 4]| r.iter().all(|v| v.is_finite());
+    let horizontal: Vec<[f64; 4]> = rules.iter().filter(finite).filter(|r| r[3] - r[1] <= RULE_THICK && r[2] - r[0] > r[3] - r[1]).copied().collect();
+    let vertical: Vec<[f64; 4]> = rules.iter().filter(finite).filter(|r| r[2] - r[0] <= RULE_THICK && r[3] - r[1] > r[2] - r[0]).copied().collect();
+    if horizontal.len() < 2 || vertical.len() < 2 || horizontal.len().saturating_mul(vertical.len()) > 4_000_000 {
+        return (out, used);
+    }
+    // Lines that touch (within two points) are one grid.
+    let lines: Vec<[f64; 4]> = horizontal.iter().chain(&vertical).copied().collect();
+    let touch = |a: &[f64; 4], b: &[f64; 4]| a[0] - 2.0 <= b[2] && b[0] - 2.0 <= a[2] && a[1] - 2.0 <= b[3] && b[1] - 2.0 <= a[3];
+    let mut group: Vec<usize> = (0..lines.len()).collect();
+    fn root(group: &mut [usize], mut i: usize) -> usize {
+        while let Some(&p) = group.get(i) {
+            if p == i {
+                break;
+            }
+            let up = group.get(p).copied().unwrap_or(p);
+            if let Some(g) = group.get_mut(i) {
+                *g = up;
+            }
+            i = p;
+        }
+        i
+    }
+    for i in 0..lines.len() {
+        for j in i + 1..lines.len() {
+            if touch(&lines[i], &lines[j]) {
+                let (a, b) = (root(&mut group, i), root(&mut group, j));
+                if a != b {
+                    group[a] = b;
+                }
+            }
+        }
+    }
+    let mut roots: Vec<usize> = (0..lines.len()).map(|i| root(&mut group, i)).collect();
+    let members = roots.clone();
+    roots.sort_unstable();
+    roots.dedup();
+    for r in roots {
+        let mine: Vec<[f64; 4]> = lines.iter().zip(&members).filter(|(_, m)| **m == r).map(|(l, _)| *l).collect();
+        let hs: Vec<[f64; 4]> = mine.iter().filter(|l| l[3] - l[1] <= RULE_THICK && l[2] - l[0] > l[3] - l[1]).copied().collect();
+        let vs: Vec<[f64; 4]> = mine.iter().filter(|l| !(l[3] - l[1] <= RULE_THICK && l[2] - l[0] > l[3] - l[1])).copied().collect();
+        if let Some(t) = grid_table(blocks, &hs, &vs, &mut used) {
+            out.push(t);
+        }
+    }
+    (out, used)
+}
+
+/// Positions within `tol` of each other, as one: their mean, sorted ascending.
+fn clustered(mut xs: Vec<f64>, tol: f64) -> Vec<f64> {
+    xs.sort_by(f64::total_cmp);
+    let mut out: Vec<(f64, usize)> = Vec::new();
+    for x in xs {
+        match out.last_mut() {
+            Some((m, n)) if (x - *m).abs() <= tol => {
+                *m = (*m * *n as f64 + x) / (*n + 1) as f64;
+                *n += 1;
+            }
+            _ => out.push((x, 1)),
+        }
+    }
+    out.into_iter().map(|(m, _)| m).collect()
+}
+
+/// The table one grid of lines draws ([`ruled_grids`]), marking the blocks it takes in `used`.
+fn grid_table(blocks: &[Block], hs: &[[f64; 4]], vs: &[[f64; 4]], used: &mut [bool]) -> Option<Table> {
+    let xs = clustered(vs.iter().map(|l| (l[0] + l[2]) / 2.0).collect(), 2.0);
+    let mut ys = clustered(hs.iter().map(|l| (l[1] + l[3]) / 2.0).collect(), 2.0);
+    ys.reverse(); // top first
+    let (cols, rows) = (xs.len().checked_sub(1)?, ys.len().checked_sub(1)?);
+    if cols == 0 || rows == 0 || cols > MAX_COLS || cols * rows > MAX_GRID_CELLS || cols * rows < 2 {
+        return None;
+    }
+    // A line at `x` (or `y`) that runs across the middle of a row band (or a column).
+    let v_at = |x: f64, top: f64, bottom: f64| {
+        let mid = (top + bottom) / 2.0;
+        vs.iter().any(|l| ((l[0] + l[2]) / 2.0 - x).abs() <= 2.0 && l[1] - 1.0 <= mid && l[3] + 1.0 >= mid)
+    };
+    let h_at = |y: f64, left: f64, right: f64| {
+        let mid = (left + right) / 2.0;
+        hs.iter().any(|l| ((l[1] + l[3]) / 2.0 - y).abs() <= 2.0 && l[0] - 1.0 <= mid && l[2] + 1.0 >= mid)
+    };
+    // Cells with no line between them merge: each grid cell's region, as its top-left cell.
+    let mut region: Vec<usize> = (0..rows * cols).collect();
+    fn find(region: &mut [usize], mut i: usize) -> usize {
+        while let Some(&p) = region.get(i) {
+            if p == i {
+                break;
+            }
+            i = p;
+        }
+        i
+    }
+    for r in 0..rows {
+        for c in 0..cols {
+            let (top, bottom, left, right) = (ys[r], ys[r + 1], xs[c], xs[c + 1]);
+            if c + 1 < cols && !v_at(xs[c + 1], top, bottom) {
+                let (a, b) = (find(&mut region, r * cols + c), find(&mut region, r * cols + c + 1));
+                let (lo, hi) = (a.min(b), a.max(b));
+                region[hi] = lo;
+            }
+            if r + 1 < rows && !h_at(ys[r + 1], left, right) {
+                let (a, b) = (find(&mut region, r * cols + c), find(&mut region, (r + 1) * cols + c));
+                let (lo, hi) = (a.min(b), a.max(b));
+                region[hi] = lo;
+            }
+        }
+    }
+    let owner: Vec<usize> = (0..rows * cols).map(|i| find(&mut region, i)).collect();
+    // Each region's extent in cells: rows r0..=r1, columns c0..=c1. A region that is not a
+    // rectangle means the lines are not a table's.
+    let mut extent: std::collections::HashMap<usize, [usize; 4]> = std::collections::HashMap::new();
+    for (i, &o) in owner.iter().enumerate() {
+        let (r, c) = (i / cols, i % cols);
+        let e = extent.entry(o).or_insert([r, c, r, c]);
+        *e = [e[0].min(r), e[1].min(c), e[2].max(r), e[3].max(c)];
+    }
+    for (o, e) in &extent {
+        let area = (e[2] - e[0] + 1) * (e[3] - e[1] + 1);
+        if owner.iter().filter(|x| *x == o).count() != area {
+            return None;
+        }
+    }
+    if extent.len() < 2 {
+        return None;
+    }
+    // The blocks in each region, by their centres.
+    let (left, right, top, bottom) = (xs[0], xs[cols], ys[0], ys[rows]);
+    let mut held: std::collections::HashMap<usize, Vec<usize>> = std::collections::HashMap::new();
+    for (i, b) in blocks.iter().enumerate() {
+        if used.get(i).copied().unwrap_or(true) || b.text.trim().is_empty() || b.rotation.abs() > 0.1 {
+            continue;
+        }
+        let (cx, cy) = ((b.rect[0] + b.rect[2]) / 2.0, (b.rect[1] + b.rect[3]) / 2.0);
+        if !(cx > left && cx < right && cy < top && cy > bottom) {
+            continue;
+        }
+        let c = xs.partition_point(|x| *x < cx).saturating_sub(1).min(cols - 1);
+        let r = ys.partition_point(|y| *y > cy).saturating_sub(1).min(rows - 1);
+        if let Some(&o) = owner.get(r * cols + c) {
+            held.entry(o).or_default().push(i);
+        }
+    }
+    if held.is_empty() {
+        return None;
+    }
+    let rtl_cells = held.values().filter(|v| v.iter().any(|&i| super::as_docx::reads_rtl(&blocks[i].text))).count();
+    let rtl = rtl_cells * 2 > held.len();
+    let mut table_rows = Vec::with_capacity(rows);
+    for r in 0..rows {
+        let mut row = Vec::new();
+        let mut c = 0;
+        while c < cols {
+            let o = owner[r * cols + c];
+            let e = extent.get(&o).copied().unwrap_or([r, c, r, c]);
+            let span = e[3] - e[1] + 1;
+            let merged = e[2] > e[0];
+            let first = e[0] == r;
+            let mut cell = Cell {
+                text: String::new(),
+                size: 11.0,
+                bold: false,
+                italic: false,
+                color: [0.0; 3],
+                font: String::new(),
+                centred: false,
+                before: 0.0,
+                span,
+                vmerge: merged.then_some(first),
+            };
+            if first && let Some(list) = held.get(&o) {
+                let mut list = list.clone();
+                // Top to bottom, then along the line in reading order.
+                list.sort_by(|&a, &b| {
+                    let (a, b) = (&blocks[a], &blocks[b]);
+                    b.rect[3].total_cmp(&a.rect[3]).then(if rtl { b.rect[2].total_cmp(&a.rect[2]) } else { a.rect[0].total_cmp(&b.rect[0]) })
+                });
+                let text: Vec<&str> = list.iter().map(|&i| blocks[i].text.trim()).filter(|t| !t.is_empty()).collect();
+                if let Some(&lead) = list.first() {
+                    let b = &blocks[lead];
+                    let (x0, x1) =
+                        list.iter().map(|&i| (blocks[i].rect[0], blocks[i].rect[2])).fold((f64::MAX, f64::MIN), |a, v| (a.0.min(v.0), a.1.max(v.1)));
+                    let (cell_left, cell_right) = (xs[e[1]], xs[e[3] + 1]);
+                    let tol = (b.size * 0.75).clamp(3.0, 12.0);
+                    let (gl, gr) = (x0 - cell_left, cell_right - x1);
+                    cell = Cell {
+                        text: text.join(" "),
+                        size: b.size,
+                        bold: b.bold,
+                        italic: b.italic,
+                        color: b.color,
+                        font: b.font.clone(),
+                        centred: gl > tol && gr > tol && (gl - gr).abs() <= tol * 2.0,
+                        ..cell
+                    };
+                }
+                for &i in &list {
+                    if let Some(u) = used.get_mut(i) {
+                        *u = true;
+                    }
+                }
+            }
+            row.push(cell);
+            c += span;
+        }
+        table_rows.push(row);
+    }
+    let heights = (0..rows).map(|r| ys[r] - ys[r + 1]).collect();
+    Some(Table { rect: [left, bottom, right, top], cols: xs[..cols].to_vec(), rows: table_rows, ruled: Some([true; 4]), rtl, heights })
+}
+
+/// [`tables`] found by the alignment of the text, leaving out the blocks `skip` marks (a ruled
+/// grid's).
+fn tables_by_alignment(blocks: &[Block], rules: &[[f64; 4]], skip: &[bool]) -> (Vec<Table>, Vec<bool>) {
     // Right-to-left cells sit against the right of their column, so their left edges don't line up:
     // where most cell text reads right to left, the columns are found on the page mirrored, by the
     // right edges, and the tables turned back to page order. Left edges are the fallback.
     let (rtl, ltr) = blocks
         .iter()
-        .filter(|b| is_cell_like(b))
+        .enumerate()
+        .filter(|(i, b)| is_cell_like(b) && !skip.get(*i).copied().unwrap_or(false))
+        .map(|(_, b)| b)
         .fold((0usize, 0usize), |(r, l), b| if super::as_docx::reads_rtl(&b.text) { (r + 1, l) } else { (r, l + 1) });
     if rtl > ltr {
         let mirror = |r: &[f64; 4]| [-r[2], r[1], -r[0], r[3]];
         let mirrored: Vec<Block> = blocks.iter().map(|b| Block { rect: mirror(&b.rect), ..b.clone() }).collect();
         let mirrored_rules: Vec<[f64; 4]> = rules.iter().map(mirror).collect();
-        let (found, consumed) = tables_by_left_edges(&mirrored, &mirrored_rules);
+        let (found, consumed) = tables_by_left_edges(&mirrored, &mirrored_rules, skip);
         if !found.is_empty() {
             return (found.into_iter().map(unmirrored).collect(), consumed);
         }
     }
-    tables_by_left_edges(blocks, rules)
+    tables_by_left_edges(blocks, rules, skip)
 }
 
 /// A table found on the mirrored page ([`tables`]) in page order: columns and cells left to right,
@@ -650,17 +905,18 @@ fn unmirrored(t: Table) -> Table {
                 font: String::new(),
                 centred: false,
                 before: 0.0,
+                vmerge: None,
                 span: 1,
             };
             std::iter::repeat_n(empty, pad).chain(row).collect()
         })
         .collect();
     let ruled = t.ruled.map(|[top, left, bottom, right]| [top, right, bottom, left]);
-    Table { rect: [-t.rect[2], t.rect[1], -t.rect[0], t.rect[3]], cols, rows, ruled, rtl: true }
+    Table { rect: [-t.rect[2], t.rect[1], -t.rect[0], t.rect[3]], cols, rows, ruled, rtl: true, heights: Vec::new() }
 }
 
 /// [`tables`] by the left edges of the cells' text.
-fn tables_by_left_edges(blocks: &[Block], rules: &[[f64; 4]]) -> (Vec<Table>, Vec<bool>) {
+fn tables_by_left_edges(blocks: &[Block], rules: &[[f64; 4]], skip: &[bool]) -> (Vec<Table>, Vec<bool>) {
     let mut budget = RULE_BUDGET;
     let mut consumed = vec![false; blocks.len()];
     // A list's bullets are not cells: beside their items' text they read as a two-column table.
@@ -671,7 +927,7 @@ fn tables_by_left_edges(blocks: &[Block], rules: &[[f64; 4]]) -> (Vec<Table>, Ve
             *b = true;
         }
     }
-    let cell_like = |i: usize, b: &Block| is_cell_like(b) && !bullet.get(i).copied().unwrap_or(false);
+    let cell_like = |i: usize, b: &Block| is_cell_like(b) && !bullet.get(i).copied().unwrap_or(false) && !skip.get(i).copied().unwrap_or(false);
     // Candidate columns: cluster the left edges of cell-like blocks.
     let mut xs: Vec<(f64, usize)> = blocks.iter().enumerate().filter(|(i, b)| cell_like(*i, b)).map(|(i, b)| (b.rect[0], i)).collect();
     xs.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -776,6 +1032,7 @@ fn tables_by_left_edges(blocks: &[Block], rules: &[[f64; 4]]) -> (Vec<Table>, Ve
                     font: b.font.clone(),
                     centred: false,
                     before: 0.0,
+                    vmerge: None,
                     span,
                 };
                 match slots.get_mut(slot) {
@@ -818,6 +1075,7 @@ fn tables_by_left_edges(blocks: &[Block], rules: &[[f64; 4]]) -> (Vec<Table>, Ve
                             font: String::new(),
                             centred: false,
                             before: 0.0,
+                            vmerge: None,
                             span: 1,
                         });
                         held.push(Vec::new());
@@ -855,7 +1113,7 @@ fn tables_by_left_edges(blocks: &[Block], rules: &[[f64; 4]]) -> (Vec<Table>, Ve
                 cell.centred = before > tol && after > tol && (before - after).abs() <= tol;
             }
         }
-        out.push(Table { rect, cols: edges, rows: rows_out, ruled: frame, rtl: false });
+        out.push(Table { rect, cols: edges, rows: rows_out, ruled: frame, rtl: false, heights: Vec::new() });
     };
     // Runs of consecutive multi-column rows are tables. Rows on either side of a run that
     // hold a single cell wide enough to span two columns (a header band, a totals row) join
@@ -1054,22 +1312,31 @@ pub(crate) fn items(pages: &[Page]) -> Vec<Item<'_>> {
         if i > 0 {
             out.push(Item::PageBreak);
         }
-        let (mut tables, mut consumed) = tables(&p.blocks, &p.rules);
-        tables.extend(side_by_side(&p.blocks, &mut consumed));
-        // A paragraph sits where its first run does: its other runs follow along its line and the
-        // lines it wraps onto.
-        let mut parts: Vec<([f64; 4], f64, Item)> = flowing_paragraphs(&p.blocks, &consumed, body)
-            .into_iter()
-            .filter_map(|runs| {
-                let first = runs.first()?.block;
-                let x1 = runs.iter().map(|r| r.block.rect[2]).fold(first.rect[2], f64::max);
-                let lvl = para_level(&runs, body);
-                Some(([first.rect[0], first.rect[1], x1, first.rect[3]], first.size, Item::Para(runs, lvl)))
-            })
-            .collect();
-        parts.extend(tables.into_iter().map(|t| (t.rect, body, Item::Table(t))));
-        parts.extend(p.images.iter().map(|im| (im.rect, (im.rect[3] - im.rect[1]).max(body), Item::Img(im))));
-        out.extend(reading_order(p, parts));
+        out.extend(page_items(p, body, &[]));
     }
     out
+}
+
+/// One page's [`items`], leaving out the blocks `skip` marks (a page's header and footer lines,
+/// which a writer places on the page itself). `body` is the document's body text size.
+pub(crate) fn page_items<'a>(p: &'a Page, body: f64, skip: &[bool]) -> Vec<Item<'a>> {
+    let (mut tables, mut consumed) = tables(&p.blocks, &p.rules);
+    for (c, s) in consumed.iter_mut().zip(skip) {
+        *c |= *s;
+    }
+    tables.extend(side_by_side(&p.blocks, &mut consumed));
+    // A paragraph sits where its first run does: its other runs follow along its line and the
+    // lines it wraps onto.
+    let mut parts: Vec<([f64; 4], f64, Item)> = flowing_paragraphs(&p.blocks, &consumed, body)
+        .into_iter()
+        .filter_map(|runs| {
+            let first = runs.first()?.block;
+            let x1 = runs.iter().map(|r| r.block.rect[2]).fold(first.rect[2], f64::max);
+            let lvl = para_level(&runs, body);
+            Some(([first.rect[0], first.rect[1], x1, first.rect[3]], first.size, Item::Para(runs, lvl)))
+        })
+        .collect();
+    parts.extend(tables.into_iter().map(|t| (t.rect, body, Item::Table(t))));
+    parts.extend(p.images.iter().map(|im| (im.rect, (im.rect[3] - im.rect[1]).max(body), Item::Img(im))));
+    reading_order(p, parts)
 }

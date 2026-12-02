@@ -1,6 +1,6 @@
 use super::as_html::language_tag;
 use super::flow::{ListKind, list_marker, number_marker};
-use super::layout::{Block, Cell, Image, Item, Page, Run, Table, body_size, items, line_pitch, reading_order};
+use super::layout::{Block, Cell, Image, Item, Page, Run, Table, body_size, line_pitch, page_items, reading_order};
 use craft_opc::{PackageOut, RT_BASE, RelOut, RelsOut};
 use craft_xml::{Writer, esc, esc_attr};
 
@@ -204,12 +204,22 @@ fn docx_table_in(t: &Table, column: Option<[f64; 2]>) -> String {
         s.push_str(&format!("<w:gridCol w:w=\"{w}\"/>"));
     }
     s.push_str("</w:tblGrid>");
-    for row in &t.rows {
+    for (r, row) in t.rows.iter().enumerate() {
         s.push_str("<w:tr>");
+        // The row's height on the page, as its least: a ruled grid keeps its rows' heights.
+        if let Some(h) = t.heights.get(r).filter(|h| h.is_finite() && **h > 0.0) {
+            s.push_str(&format!("<w:trPr><w:trHeight w:val=\"{}\" w:hRule=\"atLeast\"/></w:trPr>", (h * 20.0).round().min(31680.0) as i64));
+        }
         let mut column = 0usize;
         let cells: Vec<&Cell> = if t.rtl { row.iter().rev().collect() } else { row.iter().collect() };
         for c in cells {
             let span = if c.span > 1 { format!("<w:gridSpan w:val=\"{}\"/>", c.span) } else { String::new() };
+            // A cell merged down a column: the first holds the text, the rest continue it.
+            let span = match c.vmerge {
+                Some(true) => format!("{span}<w:vMerge w:val=\"restart\"/>"),
+                Some(false) => format!("{span}<w:vMerge/>"),
+                None => span,
+            };
             let w: i64 = widths.iter().skip(column).take(c.span).sum();
             // A cell that starts a row below the others keeps that space above its text.
             // No space after (the default paragraph style's 6 pt would make every row taller than
@@ -319,38 +329,45 @@ fn positioned_page<'a>(page: &'a Page, media: &mut Vec<(String, &'a Image)>, sha
     // text boxes in reading order; the file's block order is not the reading order.
     let blocks = reading_order(page, page.blocks.iter().map(|b| (b.rect, b.size, b)).collect());
     for b in blocks {
-        *shape_id = shape_id.saturating_add(1);
-        let rotation = layout_number(-b.rotation).rem_euclid(360.0);
-        let (sin, cos) = rotation.to_radians().sin_cos();
-        let (bw, bh) = (layout_number(b.rect[2] - b.rect[0]).max(1.0), layout_number(b.rect[3] - b.rect[1]).max(1.0));
-        let h = if b.rotation.abs() > 0.1 { layout_number(b.size).max(1.0) } else { bh };
-        // Recover the unrotated width from the axis-aligned box. Use the larger axis so
-        // quarter turns and 45-degree watermarks do not divide by (nearly) zero.
-        let w = if b.rotation.abs() <= 0.1 {
-            bw
-        } else if cos.abs() >= sin.abs() {
-            (bw - h * sin.abs()) / cos.abs()
-        } else {
-            (bh - h * cos.abs()) / sin.abs()
-        };
-        let w = layout_number(w).max(1.0);
-        let (x, y) = (layout_number(b.rect[0] + (bw - w) / 2.0), layout_number(page.height - b.rect[3] + (bh - h) / 2.0));
-        let z = if b.size >= 2.0 * body { -2 } else { 1 };
-        let style = format!(
-            "position:absolute;margin-left:{x:.3}pt;margin-top:{y:.3}pt;width:{w:.3}pt;height:{h:.3}pt;rotation:{rotation:.3};z-index:{z};mso-position-horizontal-relative:page;mso-position-vertical-relative:page"
-        );
-        s.push_str(&format!(
-            "<w:r><w:pict><v:rect id=\"Text{}\" style=\"{style}\" filled=\"f\" stroked=\"f\"><v:textbox inset=\"0,0,0,0\" style=\"mso-fit-shape-to-text:t\"><w:txbxContent><w:p><w:pPr>{}<w:spacing w:before=\"0\" w:after=\"0\"/></w:pPr>{}</w:p></w:txbxContent></v:textbox><w10:wrap type=\"none\"/></v:rect></w:pict></w:r>",
-            shape_id,
-            bidi_ppr(reads_rtl(&b.text)),
-            run_xml(&b.text, &b.font, b.size, b.bold, b.italic, b.color)
-        ));
+        s.push_str(&positioned_text(page, b, body, shape_id));
     }
     for im in &page.images {
         s.push_str(&anchored_picture(page, im, media, shape_id));
     }
     s.push_str("</w:p>");
     s
+}
+
+/// A text box fixed where `page` draws `b` (relative to the page, taking no room in the flow), as a
+/// run to put in any paragraph on that page. `body` is the page's body text size: a block twice as
+/// large (a watermark) goes behind the text.
+fn positioned_text(page: &Page, b: &Block, body: f64, shape_id: &mut usize) -> String {
+    *shape_id = shape_id.saturating_add(1);
+    let rotation = layout_number(-b.rotation).rem_euclid(360.0);
+    let (sin, cos) = rotation.to_radians().sin_cos();
+    let (bw, bh) = (layout_number(b.rect[2] - b.rect[0]).max(1.0), layout_number(b.rect[3] - b.rect[1]).max(1.0));
+    let h = if b.rotation.abs() > 0.1 { layout_number(b.size).max(1.0) } else { bh };
+    // Recover the unrotated width from the axis-aligned box. Use the larger axis so
+    // quarter turns and 45-degree watermarks do not divide by (nearly) zero.
+    let w = if b.rotation.abs() <= 0.1 {
+        bw
+    } else if cos.abs() >= sin.abs() {
+        (bw - h * sin.abs()) / cos.abs()
+    } else {
+        (bh - h * cos.abs()) / sin.abs()
+    };
+    let w = layout_number(w).max(1.0);
+    let (x, y) = (layout_number(b.rect[0] + (bw - w) / 2.0), layout_number(page.height - b.rect[3] + (bh - h) / 2.0));
+    let z = if b.size >= 2.0 * body { -2 } else { 1 };
+    let style = format!(
+        "position:absolute;margin-left:{x:.3}pt;margin-top:{y:.3}pt;width:{w:.3}pt;height:{h:.3}pt;rotation:{rotation:.3};z-index:{z};mso-position-horizontal-relative:page;mso-position-vertical-relative:page"
+    );
+    format!(
+        "<w:r><w:pict><v:rect id=\"Text{}\" style=\"{style}\" filled=\"f\" stroked=\"f\"><v:textbox inset=\"0,0,0,0\" style=\"mso-fit-shape-to-text:t\"><w:txbxContent><w:p><w:pPr>{}<w:spacing w:before=\"0\" w:after=\"0\"/></w:pPr>{}</w:p></w:txbxContent></v:textbox><w10:wrap type=\"none\"/></v:rect></w:pict></w:r>",
+        shape_id,
+        bidi_ppr(reads_rtl(&b.text)),
+        run_xml(&b.text, &b.font, b.size, b.bold, b.italic, b.color)
+    )
 }
 
 /// A picture fixed where `page` draws it (a DrawingML anchor, relative to the page, behind the text
@@ -386,6 +403,26 @@ fn anchored_picture<'a>(page: &Page, im: &'a Image, media: &mut Vec<(String, &'a
         media.push((name, im));
     }
     s
+}
+
+/// Which of a flowing page's text blocks are bands of the page rather than of its body: a line in
+/// the bottom tenth of the page, no larger than the body text, below all its other text and lines by
+/// half a line or more (a page number, "Page 1 of 13"). Word keeps such a line in a footer; here it is
+/// a text box fixed where the page draws it, so a few points more body in Word's own line heights
+/// cannot push it, and the page break after it, onto a page of its own. None on a page whose text
+/// runs past its edges. A title at the top of a page stays in the flow.
+fn text_bands(page: &Page) -> Vec<bool> {
+    let (w, h) = (page.width, page.height);
+    let within =
+        |b: &Block| b.rect.iter().all(|v| v.is_finite()) && b.rect[0] >= -1.0 && b.rect[1] >= -1.0 && b.rect[2] <= w + 1.0 && b.rect[3] <= h + 1.0;
+    if !(h.is_finite() && h > 0.0) || !page.blocks.iter().all(within) {
+        return vec![false; page.blocks.len()];
+    }
+    let body = body_size(std::slice::from_ref(page));
+    let foot = |b: &Block| b.rotation.abs() <= 0.1 && b.rect[3] <= h * 0.1 && b.size <= body * 1.05;
+    // The lowest of the rest: text outside the footer zone, and the ruled lines.
+    let lowest = page.blocks.iter().filter(|b| !foot(b)).map(|b| b.rect[1]).chain(page.rules.iter().map(|r| r[1])).fold(f64::INFINITY, f64::min);
+    page.blocks.iter().map(|b| foot(b) && b.rect[3] <= lowest - b.size * 0.5).collect()
 }
 
 /// Which of a flowing page's pictures are bands of the page rather than of its text: wholly above
@@ -433,11 +470,13 @@ fn content_box(page: &Page) -> Option<[f64; 4]> {
             .filter(|r| r.iter().all(|v| v.is_finite()) && r[2] > r[0] && r[3] >= r[1])
             .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])
     };
-    let text = union(&mut page.blocks.iter().map(|b| b.rect));
-    // The page's bands are fixed to the page ([`page_bands`]): only the pictures in the flow count.
+    // The page's bands are fixed to the page ([`page_bands`], [`text_bands`]): only the text and the
+    // pictures in the flow count.
+    let text_band = text_bands(page);
+    let text = union(&mut page.blocks.iter().zip(&text_band).filter(|(_, band)| !**band).map(|(b, _)| b.rect));
     let bands = page_bands(page);
     let flowing = page.images.iter().zip(&bands).filter(|(_, band)| !**band).map(|(i, _)| i.rect);
-    let all = union(&mut page.blocks.iter().map(|b| b.rect).chain(flowing));
+    let all = union(&mut page.blocks.iter().zip(&text_band).filter(|(_, band)| !**band).map(|(b, _)| b.rect).chain(flowing));
     // Across: the text's column. Down: everything, as the pictures flow with the text.
     match (text, all) {
         (Some(t), Some(a)) => Some([t[0], a[1], t[2], a[3]]),
@@ -468,6 +507,7 @@ fn margins(page: &Page) -> [i64; 4] {
         .zip(page_bands(page))
         .filter(|(im, band)| *band && im.rect[3] <= c[1] + 1.0 && im.rect[3].is_finite())
         .map(|(im, _)| im.rect[3])
+        .chain(page.blocks.iter().zip(text_bands(page)).filter(|(b, band)| *band && b.rect[3] <= c[1] + 1.0).map(|(b, _)| b.rect[3]))
         .fold(f64::NEG_INFINITY, f64::max);
     let bottom_edge = if foot.is_finite() { foot } else { c[1] };
     let [top, right, bottom, left] = [twips(page.height - c[3], ph), twips(page.width - c[2], pw), twips(bottom_edge, ph), twips(c[0], pw)];
@@ -807,15 +847,20 @@ pub fn docx_with_language(pages: &[Page], title: &str, language: Option<&str>) -
         } else {
             // The page's bands, fixed where it draws them, in a 1 pt paragraph that opens the page.
             let bands = page_bands(page);
+            let text_band = text_bands(page);
             let band_of = |im: &Image| page.images.iter().zip(&bands).any(|(i, band)| *band && std::ptr::eq(i, im));
-            if bands.iter().any(|b| *b) {
+            if bands.iter().chain(&text_band).any(|b| *b) {
                 body.push_str("<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\" w:line=\"20\" w:lineRule=\"exact\"/></w:pPr>");
                 for im in page.images.iter().zip(&bands).filter(|(_, band)| **band).map(|(i, _)| i) {
                     body.push_str(&anchored_picture(page, im, &mut media, &mut shape_id));
                 }
+                let page_body = body_size(std::slice::from_ref(page)).max(1.0);
+                for b in page.blocks.iter().zip(&text_band).filter(|(_, band)| **band).map(|(b, _)| b) {
+                    body.push_str(&positioned_text(page, b, page_body, &mut shape_id));
+                }
                 body.push_str("</w:p>");
             }
-            for it in items(std::slice::from_ref(page)) {
+            for it in page_items(page, body_size(pages), &text_band) {
                 match &it {
                     Item::Para(runs, lvl) => {
                         let style = match lvl {

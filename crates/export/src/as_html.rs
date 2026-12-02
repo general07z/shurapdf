@@ -241,6 +241,7 @@ mod tests {
                     font: String::new(),
                     centred: false,
                     before: 0.0,
+                    vmerge: None,
                     span: 1,
                 },
                 Cell {
@@ -252,11 +253,13 @@ mod tests {
                     font: String::new(),
                     centred: false,
                     before: 0.0,
+                    vmerge: None,
                     span: 1,
                 },
             ]],
             ruled: None,
             rtl: false,
+            heights: Vec::new(),
         };
         assert_eq!(table_html(&table, true), "<table>\n<tr><td></td><td><strong>Val</strong></td></tr>\n</table>\n");
     }
